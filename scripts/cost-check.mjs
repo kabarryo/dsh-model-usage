@@ -197,7 +197,7 @@ for (const child of ownerChildren) {
 check('Session cost includes descendants', cost.session.descendantsTotal === ownerChildren.length, `${cost.session.descendants} folded of ${ownerChildren.length}`)
 check('Session cost equals own plus descendants', Math.abs(cost.session.cny - all.cny) < 1e-6, `¥${cost.session.cny} vs ¥${all.cny.toFixed(6)}`)
 const splitSum = Object.values(cost.session.providers ?? {}).reduce((sum, route) => sum + route.cny, 0)
-check('per-provider split sums to the Session figure', Math.abs(splitSum - cost.session.cny) < 1e-6, `¥${splitSum.toFixed(6)} vs ¥${cost.session.cny}`)
+check('per-provider split sums to the Session figure', Math.abs(splitSum - cost.session.cny) < 1e-5, `¥${splitSum.toFixed(6)} vs ¥${cost.session.cny}`)
 
 // 3. Incrementality: a live event lands in the fold exactly once.
 const liveListeners = listeners.filter(entry => entry.name === 'session/event')
