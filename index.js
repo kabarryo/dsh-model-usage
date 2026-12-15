@@ -454,6 +454,30 @@ function createCostLedger({ service, log }) {
   let listing = null
   let filling = null
   let coverage = { sessions: 0, skipped: 0, scannedAt: null, scanning: false }
+  /** provider␀model → display name, resolved once from the model catalog. */
+  const labels = new Map()
+
+  /**
+   * Display name of one model route, the same string the composer's model picker
+   * shows. Unknown routes and unreadable catalogs fall back to the id.
+   * @param {string | null} provider - route name.
+   * @param {string} modelId - model id.
+   * @returns {Promise<string>} the display name.
+   */
+  async function modelLabel(provider, modelId) {
+    if (typeof provider !== 'string' || provider === '') return modelId
+    const key = `${provider}\u0000${modelId}`
+    const cached = labels.get(key)
+    if (cached !== undefined) return cached
+    let name = modelId
+    const llm = service('llm')
+    try {
+      const info = await llm?.resolveModelInfo?.(provider, modelId)
+      if (typeof info?.name === 'string' && info.name !== '') name = info.name
+    } catch { /* route not mounted, catalog offline: keep the id */ }
+    labels.set(key, name)
+    return name
+  }
 
   /**
    * Fold one persisted or live Session log through its last event.
@@ -730,7 +754,7 @@ function createCostLedger({ service, log }) {
       price: { version: PRICING.version, source: PRICING.source },
       calendar: { known: isCalendarKnown(Date.now()), years: Object.keys(HOLIDAYS) },
       session,
-      model: aggregate === null ? null : projectModelCost(modelId, aggregate),
+      model: aggregate === null ? null : projectModelCost(modelId, aggregate, await modelLabel(activeProvider, modelId)),
       corpus: { ...coverage },
     }
   }
@@ -740,13 +764,15 @@ function createCostLedger({ service, log }) {
    * it ran on, and the peer figure for the same model elsewhere.
    * @param {string} modelId - model id as the route names it.
    * @param {object} aggregate - result of {@link modelTotals}.
+   * @param {string} name - display name from the model catalog.
    * @returns {object} the Client-facing model cost block.
    */
-  function projectModelCost(modelId, aggregate) {
+  function projectModelCost(modelId, aggregate, name) {
     const main = projectTotals(aggregate.totals)
     const peer = projectTotals(aggregate.peer)
     return {
       id: modelId,
+      name,
       provider: aggregate.provider,
       row: priceRowOf(modelId),
       priced: priceRowOf(modelId) !== null,

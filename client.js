@@ -52,14 +52,14 @@ window.__ModuleLoader__.load({
 .mu-title-right{display:inline-flex;align-items:center}
 .mu-model{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mu-rule{margin-bottom:10px;border-top:0.5px solid var(--dsw-alias-border-l2)}
-.mu-row{display:grid;grid-template-columns:56px minmax(0,1fr) 34px 78px;align-items:center;gap:8px;margin-top:9px}
+.mu-row{display:grid;grid-template-columns:56px minmax(0,1fr) 40px;align-items:center;gap:8px;margin-top:9px}
 .mu-name{color:var(--dsw-alias-label-tertiary)}
 .mu-colhead{color:var(--dsw-alias-label-tertiary);font-size:11px;font-weight:400}
 .mu-status{font-weight:500}
 .mu-bar{position:relative;display:block;height:4px;border-radius:2px;background:var(--dsw-alias-bg-layer-2);overflow:hidden}
 .mu-fill{position:absolute;top:0;bottom:0;left:0;border-radius:2px;background:var(--dsw-alias-brand-primary)}
 .mu-pct{text-align:right;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
-.mu-reset{text-align:right;color:var(--dsw-alias-label-tertiary);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default}
+.mu-sub{margin:2px 0 0 64px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:15px;cursor:default}
 .mu-note{margin-top:12px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px}
 .mu-cost{margin-top:10px;padding:6px 8px;border-radius:8px;background:var(--dsw-alias-interactive-bg-hover)}
 .mu-cost-row{display:grid;grid-template-columns:56px auto;align-items:baseline;justify-content:start;gap:10px;line-height:21px}
@@ -618,7 +618,8 @@ window.__ModuleLoader__.load({
       const Portal = typeof props.useDocumentPortal === 'function' ? props.useDocumentPortal() : null
       const withPortal = panel => (Portal === null ? createPortal(panel, document.body) : h(Portal, null, panel))
 
-      const modelName = cost?.model?.id ?? (meterless ? '模型' : active.label)
+      // The composer shows the catalog name, so the panel shows the same string.
+      const modelName = cost?.model?.name ?? cost?.model?.id ?? (meterless ? '模型' : active.label)
 
       return h(React.Fragment, null,
         pill,
@@ -635,7 +636,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'mu-model', title: active?.label ?? undefined }, modelName),
           h('span', {
             className: meterless || exhausted ? 'mu-status' : 'mu-colhead',
-          }, meterless ? '仅费用' : (exhausted ? '⚠ 已用完' : '重置时间'))),
+          }, meterless ? '仅费用' : (exhausted ? '⚠ 已用完' : '已用'))),
         h('div', { className: 'mu-rule', 'aria-hidden': 'true' }),
         meterless
           ? null
@@ -645,20 +646,25 @@ window.__ModuleLoader__.load({
               const spent = isExhausted(row.value)
               const rowTone = spent ? 'danger' : tierOf(row.value?.percent ?? NaN)
               const clock = formatClock(row.value?.resetsAt ?? null)
-              return h('div', { key: row.key, className: 'mu-row' },
-                h('span', { className: spent ? 'mu-name mu-t-danger' : 'mu-name' },
-                  spent ? `⚠ ${row.name}` : row.name),
-                h('span', { className: 'mu-bar' },
-                  h('i', {
-                    className: fillClass(rowTone),
-                    style: { width: `${row.value === null ? 0 : Math.max(2, Math.round(row.value.percent))}%` },
-                  })),
-                h('span', { className: `mu-pct ${toneClass(rowTone)}`.trim() },
-                  row.value === null ? '—' : `${Math.round(row.value.percent)}%`),
-                h('span', {
-                  className: `mu-reset ${spent ? 'mu-t-danger' : ''}`.trim(),
+              const left = formatRemaining(row.value?.resetsAt ?? null, now)
+              const reset = spent
+                ? '已用完'
+                : left === null ? '重置时间未知' : `${left}后重置`
+              return h(React.Fragment, { key: row.key },
+                h('div', { className: 'mu-row' },
+                  h('span', { className: spent ? 'mu-name mu-t-danger' : 'mu-name' },
+                    spent ? `⚠ ${row.name}` : row.name),
+                  h('span', { className: 'mu-bar' },
+                    h('i', {
+                      className: fillClass(rowTone),
+                      style: { width: `${row.value === null ? 0 : Math.max(2, Math.round(row.value.percent))}%` },
+                    })),
+                  h('span', { className: `mu-pct ${toneClass(rowTone)}`.trim() },
+                    row.value === null ? '—' : `${Math.round(row.value.percent)}%`)),
+                h('div', {
+                  className: `mu-sub ${spent ? 'mu-t-danger' : ''}`.trim(),
                   title: clock === null ? undefined : `重置于 ${clock}`,
-                }, spent ? '已用完' : (formatRemaining(row.value?.resetsAt ?? null, now) ?? '—')))
+                }, reset))
             }),
         h(CostSection, { cost }),
         updateRow(update),
