@@ -187,11 +187,25 @@ plugin_manager remove_bundle target=dsh-model-usage
 纯 JS，无构建步骤：Host 半 `index.js`（路由 + 缓存 + 凭据解析 + 会话费用折叠），纯函数在 `usage.js`（用量解析）与 `cost.js`（价目、节假日日历、逐条计价），客户端半 `client.js`（`window.__ModuleLoader__.load` 注册到 `conversation.composer.dock`）。
 
 ```bash
-npm test                             # 解析 / meter 路由 / URL 拼接 / 五档阈值 / 价目与日历，30 项
+npm test                             # 解析 / meter 路由 / 价目与日历 / provider 分行，34 项
 npm run check:wiring                 # 模块装载与槽位注册
 npm run check:cost                   # 用本机会话日志跑通费用折叠、血缘与增量
 node scripts/smoke.mjs               # 真实端点全链路（读本机凭据，不打印、不上传）
 ```
+
+改代码不必每次重启：DSH 的 `hmr` 模块默认 `root: []`（只热加载配置），在所用 profile 的
+`cordis.patch.yml` 里加一条开发目录即可源码热重载——
+
+```yaml
+- id: hmr
+  disabled: false
+  config:
+    root:
+      - /绝对路径/dsh-model-usage
+```
+
+Host 半（`index.js` / `cost.js` / `usage.js`）改动约 1 秒重载插件；客户端半（`client.js`）
+的 bundle 是源文件、版本号取 mtime，`client-hmr` 会把它换进页面（面板会重挂，本地打开状态丢失）。
 
 ## License
 
