@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 
 import {
   compareVersion,
-  describeRelease,
+  describeReleaseFeed,
   meterForProvider,
   normalizeMeters,
   parseVersion,
@@ -116,26 +116,60 @@ test('compares versions numerically, not as text', () => {
   assert.equal(compareVersion('nightly', 'v0.1.3'), 0)
 })
 
-test('projects a release onto the updater view', () => {
-  const view = describeRelease('0.1.2', {
-    tag_name: 'v0.1.3',
-    html_url: 'https://example.test/tag',
-    body: '- 一条变更',
-    published_at: '2026-10-30T00:00:00Z',
-  })
-  assert.equal(view.latest, 'v0.1.3')
+/**
+ * Build a GitHub Releases Atom entry shaped like the live feed: the content is
+ * HTML, XML-escaped once inside `<content type="html">`.
+ */
+function entry(tag, updated, html) {
+  const escaped = html.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  return `<entry>
+    <id>tag:github.com,2008:Repository/1435197502/${tag}</id>
+    <updated>${updated}</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/kabarryo/dsh-model-usage/releases/tag/${tag}"/>
+    <title>${tag}</title>
+    <content type="html">${escaped}</content>
+  </entry>`
+}
+
+function feed(...entries) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/" xml:lang="en-US">
+  <id>tag:github.com,2008:https://github.com/kabarryo/dsh-model-usage/releases</id>
+  <title>Release notes from dsh-model-usage</title>
+  ${entries.join('\n')}
+</feed>`
+}
+
+test('projects the latest release from the Atom feed onto the updater view', () => {
+  const view = describeReleaseFeed('0.1.2', feed(
+    entry('v0.2.0', '2026-12-15T14:27:44Z', '<ul>\n<li>一条 &amp; 变更</li>\n<li>另一条 <code>用法</code></li>\n</ul>'),
+    entry('v0.1.3', '2026-10-30T02:36:04Z', '<ul>\n<li>旧版</li>\n</ul>'),
+  ))
+  assert.equal(view.latest, 'v0.2.0')
   assert.equal(view.available, true)
-  assert.equal(view.notes, '- 一条变更')
-  assert.equal(view.url, 'https://example.test/tag')
+  assert.equal(view.notes, '- 一条 & 变更\n- 另一条 用法')
+  assert.equal(view.url, 'https://github.com/kabarryo/dsh-model-usage/releases/tag/v0.2.0')
+  assert.equal(view.publishedAt, '2026-12-15T14:27:44Z')
 })
 
 test('the running version is never offered as an update', () => {
-  assert.equal(describeRelease('0.1.3', { tag_name: 'v0.1.3' }).available, false)
-  assert.equal(describeRelease('0.2.0', { tag_name: 'v0.1.3' }).available, false)
+  assert.equal(describeReleaseFeed('0.2.0', feed(entry('v0.2.0', '2026-12-15T14:27:44Z', ''))).available, false)
+  assert.equal(describeReleaseFeed('0.2.0', feed(entry('v0.1.3', '2026-10-30T02:36:04Z', ''))).available, false)
 })
 
-test('a release without a tag is not a release', () => {
-  assert.equal(describeRelease('0.1.2', {}), null)
-  assert.equal(describeRelease('0.1.2', null), null)
-  assert.equal(describeRelease('0.1.2', { tag_name: '' }), null)
+test('a feed without releases has no release', () => {
+  assert.equal(describeReleaseFeed('0.1.2', feed()), null)
+  assert.equal(describeReleaseFeed('0.1.2', '<feed><title>empty</title></feed>'), null)
+  assert.equal(describeReleaseFeed('0.1.2', null), null)
+  assert.equal(describeReleaseFeed('0.1.2', 42), null)
+})
+
+test('the newest stable tag wins over a release candidate and entry order', () => {
+  const view = describeReleaseFeed('0.2.0', feed(
+    entry('v0.1.3', '2026-10-30T02:36:04Z', ''),
+    entry('v0.3.0-rc.1', '2027-01-01T00:00:00Z', ''),
+    entry('v0.2.0', '2026-12-15T14:27:44Z', ''),
+  ))
+  assert.equal(view.latest, 'v0.2.0')
+  assert.equal(view.available, false)
 })

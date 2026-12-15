@@ -169,23 +169,103 @@ export function compareVersion(a, b) {
   return 0
 }
 
+const XML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' }
+
 /**
- * Project a GitHub release body onto the updater's view.
- * @param {string} current - the installed version.
- * @param {unknown} release - `releases/latest` JSON.
- * @returns {{ latest: string, url: string | null, notes: string | null, publishedAt: string | null, available: boolean } | null}
- * the projection, or null when the body carries no tag.
+ * Decode the XML/HTML entities GitHub uses in its Atom feed.
+ * @param {string} raw - escaped text.
+ * @returns {string} the decoded text; unknown entities stay verbatim.
  */
-export function describeRelease(current, release) {
-  if (release === null || typeof release !== 'object') return null
-  const latest = typeof release.tag_name === 'string' ? release.tag_name.trim() : ''
-  if (latest === '') return null
-  const notes = typeof release.body === 'string' ? release.body.trim() : ''
-  return {
-    latest,
-    url: typeof release.html_url === 'string' ? release.html_url : null,
-    notes: notes === '' ? null : notes.slice(0, 1500),
-    publishedAt: typeof release.published_at === 'string' ? release.published_at : null,
-    available: compareVersion(latest, current) > 0,
+function decodeEntities(raw) {
+  return String(raw).replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi, (whole, name) => {
+    if (name[0] === '#') {
+      const hex = name[1] === 'x' || name[1] === 'X'
+      const code = Number.parseInt(name.slice(hex ? 2 : 1), hex ? 16 : 10)
+      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return whole
+      return String.fromCodePoint(code)
+    }
+    const value = XML_ENTITIES[name.toLowerCase()]
+    return value === undefined ? whole : value
+  })
+}
+
+/**
+ * Turn an Atom `<content type="html">` body into plain release notes, one
+ * list item per line, so the stored notes match the Markdown the release API
+ * used to hand out.
+ * @param {string} raw - the XML-escaped content element body.
+ * @returns {string} trimmed plain text.
+ */
+function notesFromContent(raw) {
+  let html = String(raw).trim()
+  if (html.startsWith('<![CDATA[')) html = html.replace(/^<!\[CDATA\[/, '').replace(/\]\]>$/, '')
+  else html = decodeEntities(html)
+  const text = html
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\s*li(?:\s[^>]*)?>/gi, '- ')
+    .replace(/<\/(?:p|div|li|ul|ol|pre|blockquote|h[1-6]|tr)>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+  return decodeEntities(text)
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line !== '')
+    .join('\n')
+}
+
+/**
+ * Read one feed entry: its link, tag, update time, and notes.
+ * @param {string} body - the inner XML of one `<entry>`.
+ * @returns {{ latest: string, url: string | null, notes: string | null, publishedAt: string | null } | null}
+ */
+function readEntry(body) {
+  let href = null
+  for (const tag of body.match(/<link\b[^>]*>/gi) ?? []) {
+    if (/\brel=["']alternate["']/i.test(tag) === false) continue
+    const value = tag.match(/\bhref=["']([^"']+)["']/i)?.[1]
+    if (value !== undefined) { href = decodeEntities(value); break }
   }
+  let tag = ''
+  if (href !== null) tag = href.match(/\/releases\/tag\/([^/?#]+)/)?.[1] ?? ''
+  if (tag === '') {
+    const id = decodeEntities(body.match(/<id[^>]*>([\s\S]*?)<\/id>/i)?.[1] ?? '').trim()
+    tag = id.slice(id.lastIndexOf('/') + 1)
+  }
+  try { tag = decodeURIComponent(tag).trim() } catch { tag = tag.trim() }
+  if (tag === '') return null
+  const updated = decodeEntities(body.match(/<updated[^>]*>([\s\S]*?)<\/updated>/i)?.[1] ?? '').trim()
+  const content = body.match(/<content\b[^>]*>([\s\S]*?)<\/content>/i)?.[1] ?? ''
+  const notes = notesFromContent(content)
+  return {
+    latest: tag,
+    url: href,
+    notes: notes === '' ? null : notes.slice(0, 1500),
+    publishedAt: updated === '' ? null : updated,
+  }
+}
+
+/**
+ * Project a GitHub Releases Atom feed onto the updater's view.
+ *
+ * The public feed (`https://github.com/<repo>/releases.atom`) carries the same
+ * tag, link, timestamp, and notes as `releases/latest`, but is not served by
+ * the GitHub API and so does not share its 60-requests-per-hour limit.
+ * @param {string} current - the installed version.
+ * @param {unknown} xml - the Atom document.
+ * @returns {{ latest: string, url: string | null, notes: string | null, publishedAt: string | null, available: boolean } | null}
+ * the highest stable release in the feed, or null when the feed has no release.
+ */
+export function describeReleaseFeed(current, xml) {
+  if (typeof xml !== 'string') return null
+  const releases = []
+  for (const match of xml.matchAll(/<entry(?:\s[^>]*)?>([\s\S]*?)<\/entry>/gi)) {
+    const entry = readEntry(match[1])
+    if (entry !== null) releases.push(entry)
+  }
+  if (releases.length === 0) return null
+  // `releases/latest` skips prereleases; prefer stable tags the same way when
+  // the feed happens to list a release candidate above the newest stable tag.
+  const stable = releases.filter(release => /^v?\d+\.\d+\.\d+$/.test(release.latest))
+  const pool = stable.length > 0 ? stable : releases
+  const latest = pool.reduce((best, entry) => (compareVersion(entry.latest, best.latest) > 0 ? entry : best))
+  return { ...latest, available: compareVersion(latest.latest, current) > 0 }
 }

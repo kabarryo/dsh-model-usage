@@ -33,7 +33,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import z from '@deepseek-ai/schemastery'
-import { compareVersion, describeRelease, meterForProvider, normalizeMeters, parseUsagePayload, usageUrl, UsageFailure } from './usage.js'
+import { compareVersion, describeReleaseFeed, meterForProvider, normalizeMeters, parseUsagePayload, usageUrl, UsageFailure } from './usage.js'
 import { HOLIDAYS, PRICING, accumulate, combineTotals, emptyTotals, foldEvents, isCalendarKnown, priceRowOf, projectTotals, usageOfEvent } from './cost.js'
 
 export const name = 'dsh-model-usage'
@@ -50,6 +50,8 @@ export const UPDATE_PATH = '/api/dsh-model-usage/update'
 const DEFAULT_REPO = 'kabarryo/dsh-model-usage'
 const DEFAULT_CHECK_HOURS = 6
 const UPDATE_TIMEOUT_MS = 10_000
+/** A failed check is retried after a minute instead of waiting out the interval. */
+const FAILURE_RETRY_MS = 60_000
 
 /** Directory this module was loaded from: the git checkout the updater pulls. */
 const ROOT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -272,8 +274,10 @@ function createHub({ meters, credentials, refreshMs, timeoutMs, log }) {
 /**
  * Release checker plus fast-forward updater for one git checkout.
  *
- * The check is rate-limited by the interval and by a state file, so a restart
- * storm cannot hammer the GitHub API; the update itself is a plain
+ * The check reads the public Releases Atom feed, not `api.github.com`: the
+ * unauthenticated REST API shares a 60-requests-per-hour limit per egress IP
+ * and answers 403 once that is spent. The interval and the state file still
+ * keep a restart storm from hammering GitHub; the update itself is a plain
  * `git pull --ff-only`, never a shell string, so nothing user-supplied reaches
  * the command line.
  * @param {object} options - updater options.
@@ -333,13 +337,14 @@ function createUpdater({ rootDir, version, repo, intervalMs, stateFile, log }) {
   async function check(force = false) {
     await hydrate()
     const age = Date.now() - (state.checkedAt === 0 ? 0 : state.checkedAt)
-    if (!force && age < intervalMs) return status()
+    const wait = state.error === null ? intervalMs : Math.min(intervalMs, FAILURE_RETRY_MS)
+    if (!force && age < wait) return status()
     // Two pollers can reach the stale window together; one request answers both.
     if (checking !== null) return checking
     checking = (async () => {
     try {
-      const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-        headers: { accept: 'application/vnd.github+json', 'user-agent': `dsh-model-usage/${version}` },
+      const response = await fetch(`https://github.com/${repo}/releases.atom`, {
+        headers: { accept: 'application/atom+xml', 'user-agent': `dsh-model-usage/${version}` },
         signal: AbortSignal.timeout(UPDATE_TIMEOUT_MS),
       })
       if (response.status === 404) {
@@ -347,7 +352,9 @@ function createUpdater({ rootDir, version, repo, intervalMs, stateFile, log }) {
       } else if (!response.ok) {
         throw new UsageFailure('github', `GitHub 返回 ${response.status}`)
       } else {
-        const release = describeRelease(version, await response.json())
+        const feed = await response.text()
+        if (/<feed[\s>]/i.test(feed) === false) throw new UsageFailure('github', 'GitHub 返回了无法识别的内容')
+        const release = describeReleaseFeed(version, feed)
         state = {
           ...state,
           checkedAt: Date.now(),

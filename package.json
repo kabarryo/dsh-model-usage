@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-usage",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "DSH 输入框下方的订阅额度与费用 pill：5 小时 / 本周 / 本月用量，以及按 DS 官方价目参考计价的本会话费用与当前模型累计费用。",

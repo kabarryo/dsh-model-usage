@@ -161,7 +161,7 @@ plugin_manager install_bundle target=/绝对路径/dsh-model-usage
 
 ## 自动更新
 
-Host 半每 6 小时（可配置）查一次 GitHub Releases，结果缓存在 `$DSH_HOME/model-usage/update-check.json`，重启不会立刻重查，也不会频繁打 GitHub API。发现新版时：
+Host 半每 6 小时（可配置）通过 GitHub Releases 的 Atom 订阅源（`https://github.com/<repo>/releases.atom`）查一次最新稳定版，结果缓存在 `$DSH_HOME/model-usage/update-check.json`。查询不走 `api.github.com`，不占用未认证 REST API 每 IP 每小时 60 次的额度，避免共享出口 IP 用尽后返回 403；检查失败时 1 分钟后会自动重试，也可手动点「检查更新」。发现新版时：
 
 - pill 展开面板底部出现「新版本 vX 已发布 · 更新」；
 - 插件管理页对应的徽标与区块出现同样的提示和按钮。
