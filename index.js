@@ -34,7 +34,7 @@ import { fileURLToPath } from 'node:url'
 
 import z from '@deepseek-ai/schemastery'
 import { compareVersion, describeRelease, meterForProvider, normalizeMeters, parseUsagePayload, usageUrl, UsageFailure } from './usage.js'
-import { HOLIDAYS, PRICING, accumulate, combineTotals, emptyTotals, foldEvents, isCalendarKnown, priceRowOf, projectTotals } from './cost.js'
+import { HOLIDAYS, PRICING, accumulate, combineTotals, emptyTotals, foldEvents, isCalendarKnown, priceRowOf, projectTotals, usageOfEvent } from './cost.js'
 
 export const name = 'dsh-model-usage'
 
@@ -459,7 +459,7 @@ function createCostLedger({ service, log }) {
    * Fold one persisted or live Session log through its last event.
    * @param {string} id - Session id.
    * @param {object} sessionQuery - the corpus service.
-   * @returns {Promise<{ seq: number, totals: object } | null>} the fold, or null.
+   * @returns {Promise<{ seq: number, totals: object, model: string | null, inherited: number } | null>} the fold, or null.
    */
   async function foldSession(id, sessionQuery) {
     let snapshot
@@ -472,13 +472,20 @@ function createCostLedger({ service, log }) {
     // A forked Session carries a copied prefix of its parent's log; those calls
     // were already paid for by the parent, so only own events are priced here.
     const inherited = typeof snapshot?.inheritedEventCount === 'number' ? snapshot.inheritedEventCount : 0
-    const events = (Array.isArray(snapshot?.events) ? snapshot.events : [])
+    const all = Array.isArray(snapshot?.events) ? snapshot.events : []
+    const events = all
       .filter(event => typeof event?.seq !== 'number' || event.seq >= inherited)
     let seq = -1
-    for (const event of Array.isArray(snapshot?.events) ? snapshot.events : []) {
+    let model = null
+    for (const event of all) {
       if (typeof event?.seq === 'number' && event.seq > seq) seq = event.seq
+      if (event?.type === 'request/context' && typeof event.data?.model === 'string' && event.data.model !== '') model = event.data.model
+      if (event?.type === 'assistant/message') {
+        const source = event.data?.message?.source?.model
+        if (typeof source === 'string' && source !== '') model = source
+      }
     }
-    return { seq, totals: foldEvents(events) }
+    return { seq, totals: foldEvents(events), model, inherited }
   }
 
   /**
@@ -545,7 +552,7 @@ function createCostLedger({ service, log }) {
    * The fold for one Session, refreshing it when the live log moved past the
    * seq it covers (a missed event, or a Session opened after the last scan).
    * @param {string} id - Session id.
-   * @returns {Promise<object | null>} totals for that Session alone.
+   * @returns {Promise<{ seq: number, totals: object, model: string | null, inherited: number } | null>} that Session's fold.
    */
   async function sessionTotals(id) {
     const sessionQuery = service('sessionQuery')
@@ -557,12 +564,12 @@ function createCostLedger({ service, log }) {
     // last committed event satisfies `live.seq === entry.seq + 1`.
     const covered = entry !== undefined && !stale.has(id)
       && (live === undefined || live.seq === entry.seq + 1)
-    if (covered) return entry.totals
+    if (covered) return entry
     const folded = await foldSession(id, sessionQuery)
-    if (folded === null) return entry?.totals ?? null
+    if (folded === null) return entry ?? null
     folds.set(id, folded)
     stale.delete(id)
-    return folded.totals
+    return folded
   }
 
   /**
@@ -640,7 +647,7 @@ function createCostLedger({ service, log }) {
     if (typeof id !== 'string' || typeof event?.seq !== 'number') return
     let entry = folds.get(id)
     if (entry === undefined && event.seq === 0) {
-      entry = { seq: -1, totals: emptyTotals() }
+      entry = { seq: -1, totals: emptyTotals(), model: null, inherited: 0 }
       folds.set(id, entry)
     }
     if (entry === undefined) return
@@ -648,12 +655,18 @@ function createCostLedger({ service, log }) {
       stale.add(id)
       return
     }
+    if (event.type === 'request/context' && typeof event.data?.model === 'string' && event.data.model !== '') {
+      entry.model = event.data.model
+    }
     if (event.type === 'assistant/message') {
-      accumulate(entry.totals, {
-        model: event.data?.message?.source?.model,
-        usage: event.data?.usage,
-        time: event.time,
-      })
+      const source = event.data?.message?.source?.model
+      if (typeof source === 'string' && source !== '') entry.model = source
+    }
+    // A call that settled without a visible message (retry, failure, cancel)
+    // still burned tokens, and it reports them on its own attempt record.
+    const usage = usageOfEvent(event)
+    if (usage !== null) {
+      accumulate(entry.totals, { model: entry.model, usage, time: event.time })
     }
     entry.seq = event.seq
   }
@@ -704,13 +717,13 @@ function createCostLedger({ service, log }) {
     const own = await sessionTotals(sessionId)
     if (own === null) return null
     const totals = emptyTotals()
-    combineTotals(totals, own)
+    combineTotals(totals, own.totals)
     const children = descendantsOf(sessionId)
     let foldedChildren = 0
     for (const child of children) {
-      const childTotals = await sessionTotals(child)
-      if (childTotals === null) continue
-      combineTotals(totals, childTotals)
+      const childFold = await sessionTotals(child)
+      if (childFold === null) continue
+      combineTotals(totals, childFold.totals)
       foldedChildren += 1
     }
     const projection = projectTotals(totals)
@@ -718,6 +731,9 @@ function createCostLedger({ service, log }) {
       id: sessionId,
       descendants: foldedChildren,
       descendantsTotal: children.length,
+      // Calls inherited from the parent of a seeded/forked Session were already
+      // paid by that parent; they are excluded here, and the surface says so.
+      inherited: own.inherited,
       ...projection,
     }
   }

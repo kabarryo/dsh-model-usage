@@ -178,6 +178,52 @@ test('a non-DeepSeek model is counted but never priced', () => {
   assert.deepEqual(projectTotals(totals).unpriced, { 'Qwen/Qwen3.8-Flash-Next': 1 })
 })
 
+test('a retried attempt is billed even with no committed message', () => {
+  // The failed attempt reports its tokens on its own record: it spent them, so
+  // it must be priced, using the route named by the latest request/context.
+  const events = [
+    { type: 'request/context', seq: 0, time: at('2026-12-15T10:00:00'), data: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } },
+    {
+      type: 'assistant/attempt',
+      seq: 1,
+      time: at('2026-12-15T10:00:00'),
+      data: { turn: 1, step: 1, stream: [{ type: 'chunk', time: 1, chunk: { type: 'usage', usage: { inputTokens: 1_000_000, outputTokens: 0 } } }] },
+    },
+    {
+      type: 'assistant/message',
+      seq: 2,
+      time: at('2026-12-15T10:01:00'),
+      data: {
+        message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } },
+        // No top-level usage: the stream chunk is the only record.
+        stream: [{ type: 'chunk', time: 2, chunk: { type: 'usage', usage: { inputTokens: 2_000_000, outputTokens: 0 } } }],
+      },
+    },
+  ]
+  const totals = foldEvents(events)
+  assert.equal(totals.calls, 2, 'both the attempt and the message bill')
+  // 1M + 2M uncached tokens at the 2 CNY/M peak rate.
+  assert.ok(Math.abs(totals.cny - 6) < 1e-9, `expected 6, got ${totals.cny}`)
+  assert.equal(totals.tokens.uncachedInputTokens, 3_000_000)
+  assert.deepEqual(Object.keys(totals.models), ['deepseek-v4.1-flash'])
+})
+
+test('the stream usage wins over a stale top-level record', () => {
+  const event = {
+    type: 'assistant/message',
+    seq: 0,
+    time: at('2026-12-15T22:00:00'),
+    data: {
+      message: { source: { model: 'deepseek-flash' } },
+      usage: { inputTokens: 1, outputTokens: 1 },
+      stream: [{ type: 'chunk', time: 1, chunk: { type: 'usage', usage: { inputTokens: 1_000_000, outputTokens: 0 } } }],
+    },
+  }
+  const totals = foldEvents([event])
+  assert.equal(totals.tokens.uncachedInputTokens, 1_000_000)
+  assert.ok(Math.abs(totals.cny - 1) < 1e-9)
+})
+
 test('accumulate and combineTotals agree with a straight fold', () => {
   const first = { type: 'assistant/message', seq: 0, time: at('2026-12-15T10:00:00'), data: { message: { source: { model: 'deepseek-flash' } }, usage: { inputTokens: 10, cacheReadTokens: 20, outputTokens: 30 } } }
   const second = { type: 'assistant/message', seq: 1, time: at('2026-12-15T22:00:00'), data: { message: { source: { model: 'deepseek-v4-pro' } }, usage: { inputTokens: 40, cacheReadTokens: 50, outputTokens: 60 } } }

@@ -333,19 +333,57 @@ export function combineTotals(target, source) {
 }
 
 /**
+ * Provider-reported usage of one accounting event.
+ *
+ * Two event types bill tokens: a committed `assistant/message`, and an
+ * `assistant/attempt` for a call that settled without a model-visible message
+ * (a failure, a retry, a cancellation mid-stream). The attempt's tokens were
+ * still spent, so both are priced. The authoritative number sits in the last
+ * `usage` chunk of the recorded stream; `assistant/message.usage` is the same
+ * figure, kept as the fallback for records that carry no stream.
+ * @param {object} event - one Session event.
+ * @returns {object | null} the usage record, or null when the event bills nothing.
+ */
+export function usageOfEvent(event) {
+  const type = event?.type
+  if (type !== 'assistant/message' && type !== 'assistant/attempt') return null
+  let last = null
+  const stream = event.data?.stream
+  if (Array.isArray(stream)) {
+    for (const record of stream) {
+      if (record?.type === 'chunk' && record.chunk?.type === 'usage' && record.chunk.usage) last = record.chunk.usage
+    }
+  }
+  return last ?? event.data?.usage ?? null
+}
+
+/**
  * Fold a whole event list into totals.
+ *
+ * Model identity is not repeated on every billing event: an attempt carries
+ * only its stream, so the owning route comes from the last `request/context`
+ * (or the message's own source) seen before it.
  * @param {readonly object[]} events - Session events, in seq order.
- * @param {{ sessionId?: string }} [options] - optional id used only by callers.
  * @returns {object} totals for the sequence.
  */
-export function foldEvents(events, options = {}) {
+export function foldEvents(events) {
   const totals = emptyTotals()
   if (!Array.isArray(events)) return totals
+  let model = null
   for (const event of events) {
-    if (event?.type !== 'assistant/message') continue
+    if (event?.type === 'request/context') {
+      if (typeof event.data?.model === 'string' && event.data.model !== '') model = event.data.model
+      continue
+    }
+    if (event?.type === 'assistant/message') {
+      const source = event.data?.message?.source?.model
+      if (typeof source === 'string' && source !== '') model = source
+    }
+    const usage = usageOfEvent(event)
+    if (usage === null) continue
     accumulate(totals, {
-      model: event.data?.message?.source?.model,
-      usage: event.data?.usage,
+      model,
+      usage,
       time: event.time,
     })
   }

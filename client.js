@@ -239,12 +239,13 @@ window.__ModuleLoader__.load({
 
     /**
      * What one Session's figure covers.
-     * @param {{ calls: number, descendants: number }} session - session cost.
+     * @param {{ calls: number, descendants: number, inherited: number }} session - session cost.
      * @returns {string} the sub-line.
      */
     function sessionCostNote(session) {
       const parts = [`${formatCount(session.calls)} 次调用`]
       if (session.descendants > 0) parts.push(`${session.descendants} 个子任务`)
+      if (session.inherited > 0) parts.push('已扣继承上下文')
       return parts.join(' · ')
     }
 

@@ -57,7 +57,11 @@ async function loadCorpus() {
         if (value.type === 'session') { header = value; continue }
         if (typeof value.seq === 'number') events.push(value)
       }
-      if (header?.id) corpus.set(header.id, { header, events })
+      // A seeded/forked Session copies its parent's prefix into its own log and
+      // marks the boundary with `session/end-seed { inherited: true }`.
+      const boundary = events.find(event => event?.type === 'session/end-seed' && event.data?.inherited === true)
+      const inherited = boundary === undefined ? 0 : boundary.seq
+      if (header?.id) corpus.set(header.id, { header, events, inherited })
     }
   }
   return corpus
@@ -86,7 +90,11 @@ const ctx = {
         readSession: async (id) => {
           const entry = corpus.get(id)
           if (entry === undefined) throw new Error(`unknown session ${id}`)
-          return { session: entry.header, events: entry.events.map(event => structuredClone(event)) }
+          return {
+            session: entry.header,
+            inheritedEventCount: entry.inherited,
+            events: entry.events.map(event => structuredClone(event)),
+          }
         },
       }
     }
@@ -146,8 +154,8 @@ const row = priceRowOf(model)
 const expected = emptyTotals()
 const expectedIds = new Set()
 let expectedSessions = 0
-for (const { events } of corpus.values()) {
-  const folded = foldEvents(events)
+for (const { events, inherited } of corpus.values()) {
+  const folded = foldEvents(events.filter(event => event.seq >= inherited))
   let counted = false
   for (const [id, values] of Object.entries(folded.models)) {
     if (priceRowOf(id) !== row) continue
@@ -164,10 +172,15 @@ check('model tokens equal the direct re-fold', JSON.stringify(cost.model.tokens)
 check('pooled ids are reported', JSON.stringify(cost.model.ids) === JSON.stringify([...expectedIds].sort()), JSON.stringify(cost.model.ids))
 
 // 2. Lineage: the Session cost is its own log plus its descendants.
-const ownTotals = foldEvents(corpus.get(ownerId).events)
+const ownerEntry = corpus.get(ownerId)
+const ownTotals = foldEvents(ownerEntry.events.filter(event => event.seq >= ownerEntry.inherited))
 const all = emptyTotals()
 combineTotals(all, ownTotals)
-for (const child of ownerChildren) combineTotals(all, foldEvents(corpus.get(child)?.events ?? []))
+for (const child of ownerChildren) {
+  const entry = corpus.get(child)
+  if (entry === undefined) continue
+  combineTotals(all, foldEvents(entry.events.filter(event => event.seq >= entry.inherited)))
+}
 check('Session cost includes descendants', cost.session.descendantsTotal === ownerChildren.length, `${cost.session.descendants} folded of ${ownerChildren.length}`)
 check('Session cost equals own plus descendants', Math.abs(cost.session.cny - all.cny) < 1e-6, `¥${cost.session.cny} vs ¥${all.cny.toFixed(6)}`)
 
