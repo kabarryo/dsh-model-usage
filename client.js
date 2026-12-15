@@ -250,16 +250,44 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * What the model's total covers.
-     * @param {{ id: string, ids: string[], sessions: number, priced: boolean, scanning: boolean }} model - model total.
+     * Per-route split of one Session, when it ran on more than one provider.
+     * @param {object} providers - provider name → projected cost window.
+     * @returns {string | null} the sub-line, or null for a single route.
+     */
+    function routeCostNote(providers) {
+      const entries = Object.entries(providers ?? {}).sort((left, right) => right[1].cny - left[1].cny)
+      if (entries.length < 2) return null
+      const shown = entries.slice(0, 3).map(([provider, route]) => `${provider} ${formatCny(route.cny)}`)
+      if (entries.length > 3) shown.push(`等 ${entries.length} 个路由`)
+      return shown.join(' · ')
+    }
+
+    /**
+     * What the model's total on the active route covers.
+     * @param {{ id: string, provider: string | null, ids: string[], sessions: number, priced: boolean, scanning: boolean }} model - model total.
      * @returns {string} the sub-line.
      */
     function modelCostNote(model) {
-      const parts = [model.id, `本机 ${formatCount(model.sessions)} 个会话`]
+      const parts = [model.provider ?? '未知路由', model.id]
       if (Array.isArray(model.ids) && model.ids.length > 1) parts.push(`同档 ${model.ids.length} 个 id`)
+      parts.push(`本机 ${formatCount(model.sessions)} 个会话`)
       if (model.priced !== true) parts.push('非 DeepSeek 价目，未计价')
       if (model.scanning === true) parts.push('统计中…')
       return parts.join(' · ')
+    }
+
+    /**
+     * The same model on other routes, kept apart from the active route's figure.
+     * @param {{ provider: string | null, peer: object | null, routes: object[] }} model - model total.
+     * @returns {string | null} the peer line, or null when nothing runs elsewhere.
+     */
+    function modelPeerNote(model) {
+      if (model.peer === null || model.peer === undefined || model.peer.cny <= 0) return null
+      const others = (model.routes ?? []).filter(route => route.provider !== model.provider)
+      const names = others.slice(0, 2).map(route => route.provider)
+      const suffix = others.length > 2 ? ` 等 ${others.length} 个` : ''
+      const where = names.length === 0 ? '' : `（${names.join('、')}${suffix}）`
+      return `同模型其他路由 ${formatCny(model.peer.cny)} · ${formatCount(model.peer.sessions)} 个会话${where}`
     }
 
     /**
@@ -272,23 +300,27 @@ window.__ModuleLoader__.load({
       if (cost === null || cost.available !== true) return null
       const session = cost.session ?? null
       const model = cost.model ?? null
+      const routes = session === null ? null : routeCostNote(session.providers)
+      const peer = model === null ? null : modelPeerNote(model)
       const shown = [
         session === null ? null : h(React.Fragment, { key: 'session' },
           h('div', { className: 'mu-cost-row' },
             h('span', { className: 'mu-name' }, '本会话费用'),
             h('em', null, formatCny(session.cny) ?? '—')),
-          h('div', { className: 'mu-cost-sub' }, sessionCostNote(session))),
+          h('div', { className: 'mu-cost-sub' }, sessionCostNote(session)),
+          routes === null ? null : h('div', { className: 'mu-cost-sub' }, routes)),
         model === null ? null : h(React.Fragment, { key: 'model' },
           h('div', { className: 'mu-cost-row' },
             h('span', { className: 'mu-name' }, '当前模型累计'),
             h('em', null, model.priced === true ? (formatCny(model.cny) ?? '—') : '—')),
-          h('div', { className: 'mu-cost-sub' }, modelCostNote(model))),
+          h('div', { className: 'mu-cost-sub' }, modelCostNote(model)),
+          peer === null ? null : h('div', { className: 'mu-cost-sub' }, peer)),
       ].filter(part => part !== null)
       if (shown.length === 0) return null
       return h('div', { className: 'mu-cost' },
         shown,
         h('div', { className: 'mu-note' },
-          `按 DeepSeek 官方价目（${cost.price?.version ?? '—'}）参考计价，非本订阅实际扣费；`,
+          `按 DeepSeek 官方价目（${cost.price?.version ?? '—'}）折算，仅作参考，非各 provider 实付；`,
           '工作日 9–12、14–18 为高峰价'))
     }
 

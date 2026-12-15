@@ -239,31 +239,65 @@ export function costOfUsage(usage, rowKey, peak) {
 }
 
 /**
- * An empty accumulator. Every surface sums these, never raw events.
- * @returns {object} zeroed totals.
+ * A zeroed cost window: money, call count, the peak/idle split, token buckets.
+ * Models and routes reuse this shape, so every level of the tree sums the same
+ * way without a second implementation.
+ * @returns {object} zeroed window.
  */
-export function emptyTotals() {
+function emptyWindow() {
   return {
     cny: 0,
     calls: 0,
     peak: { cny: 0, calls: 0 },
     idle: { cny: 0, calls: 0 },
     tokens: { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
+  }
+}
+
+/**
+ * An empty accumulator. Every surface sums these, never raw events.
+ * @returns {object} zeroed totals.
+ */
+export function emptyTotals() {
+  return {
+    ...emptyWindow(),
+    /** Per model id, every route pooled. */
     models: {},
+    /** Per provider route: the same window plus its own per-model rows. */
+    providers: {},
+    /** Model id → call count for models no official row prices. */
     unpriced: {},
   }
 }
 
 /**
+ * Add one priced call into a window, in place.
+ * @param {object} target - window accumulator.
+ * @param {{ uncachedInputTokens: number, cacheReadTokens: number, cacheWriteTokens: number, outputTokens: number }} tokens - token buckets.
+ * @param {number} cny - this call's cost.
+ * @param {boolean} peak - whether the call fell in a peak window.
+ * @returns {void}
+ */
+function addCall(target, tokens, cny, peak) {
+  target.cny += cny
+  target.calls += 1
+  for (const key of Object.keys(target.tokens)) target.tokens[key] += tokens[key]
+  const window = peak ? target.peak : target.idle
+  window.cny += cny
+  window.calls += 1
+}
+
+/**
  * Fold one model call into a totals record, in place.
  * @param {object} totals - accumulator.
- * @param {{ model?: unknown, usage?: object, time?: number }} call - one `assistant/message` accounting.
+ * @param {{ provider?: unknown, model?: unknown, usage?: object, time?: number }} call - one billed call.
  * @returns {object} the same accumulator.
  */
 export function accumulate(totals, call) {
   const usage = call?.usage
   if (usage === null || typeof usage !== 'object') return totals
   const model = typeof call.model === 'string' && call.model !== '' ? call.model : 'unknown'
+  const provider = typeof call.provider === 'string' && call.provider !== '' ? call.provider : 'unknown'
   const rowKey = priceRowOf(model)
   const peek = value => (Number.isFinite(value) && value > 0 ? value : 0)
   const tokens = {
@@ -272,33 +306,32 @@ export function accumulate(totals, call) {
     cacheWriteTokens: peek(usage.cacheWriteTokens),
     outputTokens: peek(usage.outputTokens),
   }
-  totals.calls += 1
-  totals.tokens.uncachedInputTokens += tokens.uncachedInputTokens
-  totals.tokens.cacheReadTokens += tokens.cacheReadTokens
-  totals.tokens.cacheWriteTokens += tokens.cacheWriteTokens
-  totals.tokens.outputTokens += tokens.outputTokens
-  const row = totals.models[model] ?? (totals.models[model] = { ...emptyTotals(), model })
-  row.calls += 1
-  row.tokens.uncachedInputTokens += tokens.uncachedInputTokens
-  row.tokens.cacheReadTokens += tokens.cacheReadTokens
-  row.tokens.cacheWriteTokens += tokens.cacheWriteTokens
-  row.tokens.outputTokens += tokens.outputTokens
-  if (rowKey === null) {
-    totals.unpriced[model] = (totals.unpriced[model] ?? 0) + 1
-    row.unpriced[model] = (row.unpriced[model] ?? 0) + 1
-    return totals
-  }
   const peak = isPeak(call.time)
-  const cny = costOfUsage(usage, rowKey, peak)
-  totals.cny += cny
-  row.cny += cny
-  const window = peak ? totals.peak : totals.idle
-  window.cny += cny
-  window.calls += 1
-  const rowWindow = peak ? row.peak : row.idle
-  rowWindow.cny += cny
-  rowWindow.calls += 1
+  const cny = rowKey === null ? 0 : costOfUsage(usage, rowKey, peak)
+  addCall(totals, tokens, cny, peak)
+  addCall(totals.models[model] ?? (totals.models[model] = emptyWindow()), tokens, cny, peak)
+  const route = totals.providers[provider]
+    ?? (totals.providers[provider] = { ...emptyWindow(), models: {} })
+  addCall(route, tokens, cny, peak)
+  addCall(route.models[model] ?? (route.models[model] = emptyWindow()), tokens, cny, peak)
+  if (rowKey === null) totals.unpriced[model] = (totals.unpriced[model] ?? 0) + 1
   return totals
+}
+
+/**
+ * Add one cost window into another, in place.
+ * @param {object} target - window that receives the values.
+ * @param {object} source - window to add.
+ * @returns {void}
+ */
+function mergeWindow(target, source) {
+  target.cny += source.cny ?? 0
+  target.calls += source.calls ?? 0
+  target.peak.cny += source.peak?.cny ?? 0
+  target.peak.calls += source.peak?.calls ?? 0
+  target.idle.cny += source.idle?.cny ?? 0
+  target.idle.calls += source.idle?.calls ?? 0
+  for (const key of Object.keys(target.tokens)) target.tokens[key] += source.tokens?.[key] ?? 0
 }
 
 /**
@@ -309,22 +342,17 @@ export function accumulate(totals, call) {
  */
 export function combineTotals(target, source) {
   if (source === null || typeof source !== 'object') return target
-  target.cny += source.cny ?? 0
-  target.calls += source.calls ?? 0
-  target.peak.cny += source.peak?.cny ?? 0
-  target.peak.calls += source.peak?.calls ?? 0
-  target.idle.cny += source.idle?.cny ?? 0
-  target.idle.calls += source.idle?.calls ?? 0
-  for (const key of Object.keys(target.tokens)) target.tokens[key] += source.tokens?.[key] ?? 0
+  mergeWindow(target, source)
   for (const [model, row] of Object.entries(source.models ?? {})) {
-    const own = target.models[model] ?? (target.models[model] = { ...emptyTotals(), model })
-    own.cny += row.cny ?? 0
-    own.calls += row.calls ?? 0
-    own.peak.cny += row.peak?.cny ?? 0
-    own.peak.calls += row.peak?.calls ?? 0
-    own.idle.cny += row.idle?.cny ?? 0
-    own.idle.calls += row.idle?.calls ?? 0
-    for (const key of Object.keys(own.tokens)) own.tokens[key] += row.tokens?.[key] ?? 0
+    mergeWindow(target.models[model] ?? (target.models[model] = emptyWindow()), row)
+  }
+  for (const [provider, route] of Object.entries(source.providers ?? {})) {
+    const own = target.providers[provider]
+      ?? (target.providers[provider] = { ...emptyWindow(), models: {} })
+    mergeWindow(own, route)
+    for (const [model, row] of Object.entries(route.models ?? {})) {
+      mergeWindow(own.models[model] ?? (own.models[model] = emptyWindow()), row)
+    }
   }
   for (const [model, count] of Object.entries(source.unpriced ?? {})) {
     target.unpriced[model] = (target.unpriced[model] ?? 0) + count
@@ -369,19 +397,23 @@ export function usageOfEvent(event) {
 export function foldEvents(events) {
   const totals = emptyTotals()
   if (!Array.isArray(events)) return totals
+  let provider = null
   let model = null
   for (const event of events) {
     if (event?.type === 'request/context') {
+      if (typeof event.data?.provider === 'string' && event.data.provider !== '') provider = event.data.provider
       if (typeof event.data?.model === 'string' && event.data.model !== '') model = event.data.model
       continue
     }
     if (event?.type === 'assistant/message') {
-      const source = event.data?.message?.source?.model
-      if (typeof source === 'string' && source !== '') model = source
+      const source = event.data?.message?.source
+      if (typeof source?.provider === 'string' && source.provider !== '') provider = source.provider
+      if (typeof source?.model === 'string' && source.model !== '') model = source.model
     }
     const usage = usageOfEvent(event)
     if (usage === null) continue
     accumulate(totals, {
+      provider,
       model,
       usage,
       time: event.time,
@@ -398,20 +430,48 @@ export function foldEvents(events) {
  */
 export function projectTotals(totals) {
   return {
-    cny: round(totals.cny),
-    calls: totals.calls,
-    peak: { cny: round(totals.peak.cny), calls: totals.peak.calls },
-    idle: { cny: round(totals.idle.cny), calls: totals.idle.calls },
-    tokens: { ...totals.tokens },
-    models: Object.fromEntries(Object.entries(totals.models ?? {})
-      .sort((left, right) => right[1].cny - left[1].cny)
-      .map(([model, row]) => [model, {
-        cny: round(row.cny),
-        calls: row.calls,
-        tokens: { ...row.tokens },
-      }])),
+    ...projectWindow(totals),
+    models: projectModels(totals.models),
+    providers: Object.fromEntries(
+      Object.entries(totals.providers ?? {})
+        .sort((left, right) => (right[1].cny ?? 0) - (left[1].cny ?? 0))
+        .map(([provider, route]) => [provider, {
+          ...projectWindow(route),
+          models: projectModels(route.models),
+        }]),
+    ),
     unpriced: { ...totals.unpriced },
   }
+}
+
+/**
+ * One window at wire precision.
+ * @param {object} window - cost window.
+ * @returns {object} projected window.
+ */
+function projectWindow(window) {
+  return {
+    cny: round(window.cny),
+    calls: window.calls,
+    peak: { cny: round(window.peak.cny), calls: window.peak.calls },
+    idle: { cny: round(window.idle.cny), calls: window.idle.calls },
+    tokens: { ...window.tokens },
+  }
+}
+
+/**
+ * Per-model rows at wire precision, most expensive first.
+ * @param {object} models - model id → window.
+ * @returns {object} projected rows.
+ */
+function projectModels(models) {
+  return Object.fromEntries(Object.entries(models ?? {})
+    .sort((left, right) => (right[1].cny ?? 0) - (left[1].cny ?? 0))
+    .map(([model, row]) => [model, {
+      cny: round(row.cny),
+      calls: row.calls,
+      tokens: { ...row.tokens },
+    }]))
 }
 
 /**

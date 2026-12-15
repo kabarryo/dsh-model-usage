@@ -149,26 +149,39 @@ function check(label, ok, detail) {
 }
 
 // 1. Coverage: the ledger's model total must equal a direct re-fold of the
-//    corpus, pooled the way the route pools it (one official price row).
+//    corpus, scoped to the route the request names (the active provider), with
+//    every other route summed separately as the peer figure.
+const ACTIVE = 'opencode-go'
 const row = priceRowOf(model)
-const expected = emptyTotals()
+const byProvider = new Map()
+const sessionsByProvider = new Map()
 const expectedIds = new Set()
-let expectedSessions = 0
 for (const { events, inherited } of corpus.values()) {
   const folded = foldEvents(events.filter(event => event.seq >= inherited))
-  let counted = false
-  for (const [id, values] of Object.entries(folded.models)) {
-    if (priceRowOf(id) !== row) continue
-    expectedIds.add(id)
-    counted = true
-    combineTotals(expected, values)
+  for (const [provider, route] of Object.entries(folded.providers)) {
+    let counted = false
+    const bucket = byProvider.get(provider) ?? emptyTotals()
+    for (const [id, values] of Object.entries(route.models)) {
+      if (priceRowOf(id) !== row) continue
+      expectedIds.add(id)
+      counted = true
+      combineTotals(bucket, values)
+    }
+    if (!counted) continue
+    byProvider.set(provider, bucket)
+    sessionsByProvider.set(provider, (sessionsByProvider.get(provider) ?? 0) + 1)
   }
-  if (counted) expectedSessions += 1
 }
+const expected = byProvider.get(ACTIVE) ?? emptyTotals()
+const expectedPeer = emptyTotals()
+for (const [provider, totals] of byProvider) if (provider !== ACTIVE) combineTotals(expectedPeer, totals)
 check('corpus reaches every stored Session', cost.corpus.scannedAt !== null, `${cost.corpus.sessions} folded, ${cost.corpus.skipped} skipped, ${fillMs} ms`)
-check('model total covers every Session with that model', cost.model.sessions === expectedSessions, `${cost.model.sessions} vs ${expectedSessions}`)
-check('model total equals a direct re-fold', Math.abs(cost.model.cny - expected.cny) < 1e-6, `¥${cost.model.cny} vs ¥${expected.cny.toFixed(6)}`)
+check('the main figure names the active route', cost.model.provider === ACTIVE, `${cost.model.provider}`)
+check('model total covers every Session on that route', cost.model.sessions === (sessionsByProvider.get(ACTIVE) ?? 0), `${cost.model.sessions} vs ${sessionsByProvider.get(ACTIVE) ?? 0}`)
+check('active-route total equals a direct re-fold', Math.abs(cost.model.cny - expected.cny) < 1e-6, `¥${cost.model.cny} vs ¥${expected.cny.toFixed(6)}`)
 check('model tokens equal the direct re-fold', JSON.stringify(cost.model.tokens) === JSON.stringify(expected.tokens), JSON.stringify(cost.model.tokens))
+check('peer total holds every other route', Math.abs((cost.model.peer?.cny ?? 0) - expectedPeer.cny) < 1e-6, `¥${cost.model.peer?.cny ?? 0} vs ¥${expectedPeer.cny.toFixed(6)}`)
+check('routes are listed with their own figures', Array.isArray(cost.model.routes) && cost.model.routes.every(route => typeof route.cny === 'number'), JSON.stringify(cost.model.routes?.map(route => [route.provider, route.cny])))
 check('pooled ids are reported', JSON.stringify(cost.model.ids) === JSON.stringify([...expectedIds].sort()), JSON.stringify(cost.model.ids))
 
 // 2. Lineage: the Session cost is its own log plus its descendants.
@@ -183,6 +196,8 @@ for (const child of ownerChildren) {
 }
 check('Session cost includes descendants', cost.session.descendantsTotal === ownerChildren.length, `${cost.session.descendants} folded of ${ownerChildren.length}`)
 check('Session cost equals own plus descendants', Math.abs(cost.session.cny - all.cny) < 1e-6, `¥${cost.session.cny} vs ¥${all.cny.toFixed(6)}`)
+const splitSum = Object.values(cost.session.providers ?? {}).reduce((sum, route) => sum + route.cny, 0)
+check('per-provider split sums to the Session figure', Math.abs(splitSum - cost.session.cny) < 1e-6, `¥${splitSum.toFixed(6)} vs ¥${cost.session.cny}`)
 
 // 3. Incrementality: a live event lands in the fold exactly once.
 const liveListeners = listeners.filter(entry => entry.name === 'session/event')
@@ -210,7 +225,9 @@ check('foreign model is reported unpriced', foreign.cost.model.priced === false 
 
 console.log('')
 console.log(`Session ${ownerId.slice(0, 24)}…  ¥${cost.session.cny.toFixed(2)} over ${cost.session.calls} calls (${cost.session.descendants} sub-agent Sessions)`)
-console.log(`Model ${model}  ¥${cost.model.cny.toFixed(2)} across ${cost.model.sessions} Sessions, ${cost.model.calls} calls`)
+console.log(`Model ${model} on ${cost.model.provider}  ¥${cost.model.cny.toFixed(2)} across ${cost.model.sessions} Sessions, ${cost.model.calls} calls`)
+for (const route of cost.model.routes ?? []) console.log(`  ${route.provider}: ¥${route.cny.toFixed(2)} (${route.sessions} sessions)`)
+if (cost.model.peer) console.log(`  peer routes: ¥${cost.model.peer.cny.toFixed(2)} (${cost.model.peer.sessions} sessions)`)
 console.log(`  peak ¥${cost.model.peak.cny.toFixed(2)} / idle ¥${cost.model.idle.cny.toFixed(2)}`)
 console.log(`  tokens: miss ${cost.model.tokens.uncachedInputTokens}, hit ${cost.model.tokens.cacheReadTokens}, out ${cost.model.tokens.outputTokens}`)
 if (verbose) console.log(JSON.stringify(cost, null, 2))

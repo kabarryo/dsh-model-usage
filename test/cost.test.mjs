@@ -178,6 +178,45 @@ test('a non-DeepSeek model is counted but never priced', () => {
   assert.deepEqual(projectTotals(totals).unpriced, { 'Qwen/Qwen3.8-Flash-Next': 1 })
 })
 
+test('one model on two providers is two bills, not one pooled number', () => {
+  const message = (seq, provider, inputTokens) => ({
+    type: 'assistant/message',
+    seq,
+    time: at('2026-12-15T10:00:00'),
+    data: {
+      message: { source: { provider, model: 'deepseek-v4.1-flash' } },
+      usage: { inputTokens, outputTokens: 0 },
+    },
+  })
+  const totals = foldEvents([message(0, 'opencode-go', 1_000_000), message(1, 'swufe', 2_000_000)])
+  // Both calls sit in a peak window: 2 CNY/M for uncached Flash input.
+  assert.deepEqual(Object.keys(totals.providers), ['opencode-go', 'swufe'])
+  assert.equal(totals.providers['opencode-go'].cny, 2)
+  assert.equal(totals.providers.swufe.cny, 4)
+  assert.equal(totals.providers.swufe.models['deepseek-v4.1-flash'].cny, 4)
+  // The pooled per-model view still exists, and equals the two routes.
+  assert.equal(totals.models['deepseek-v4.1-flash'].cny, 6)
+  const wire = projectTotals(totals)
+  assert.deepEqual(Object.keys(wire.providers), ['swufe', 'opencode-go'])
+  assert.equal(wire.providers.swufe.cny, 4)
+  assert.deepEqual(Object.keys(wire.providers.swufe.models), ['deepseek-v4.1-flash'])
+})
+
+test('an attempt inherits the provider named by the last request/context', () => {
+  const events = [
+    { type: 'request/context', seq: 0, time: at('2026-12-15T10:00:00'), data: { provider: 'deepseek-official', model: 'deepseek-flash' } },
+    {
+      type: 'assistant/attempt',
+      seq: 1,
+      time: at('2026-12-15T10:00:00'),
+      data: { turn: 1, step: 1, stream: [{ type: 'chunk', time: 1, chunk: { type: 'usage', usage: { inputTokens: 1_000_000 } } }] },
+    },
+  ]
+  const totals = foldEvents(events)
+  assert.equal(totals.providers['deepseek-official'].cny, 2)
+  assert.equal(totals.models['deepseek-flash'].cny, 2)
+})
+
 test('a retried attempt is billed even with no committed message', () => {
   // The failed attempt reports its tokens on its own record: it spent them, so
   // it must be priced, using the route named by the latest request/context.
@@ -246,7 +285,7 @@ test('wire projection drops internals and orders models by cost', () => {
   accumulate(totals, { model: 'deepseek-flash', usage: { inputTokens: 10, outputTokens: 10 }, time: at('2026-12-15T10:00:00') })
   accumulate(totals, { model: 'deepseek-v4-pro', usage: { inputTokens: 1_000, outputTokens: 1_000 }, time: at('2026-12-15T10:00:00') })
   const wire = projectTotals(totals)
-  assert.deepEqual(Object.keys(wire), ['cny', 'calls', 'peak', 'idle', 'tokens', 'models', 'unpriced'])
+  assert.deepEqual(Object.keys(wire), ['cny', 'calls', 'peak', 'idle', 'tokens', 'models', 'providers', 'unpriced'])
   assert.deepEqual(Object.keys(wire.models), ['deepseek-v4-pro', 'deepseek-flash'])
   assert.equal(typeof wire.cny, 'number')
   assert.equal(Number.isFinite(wire.cny), true)

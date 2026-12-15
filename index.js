@@ -477,15 +477,20 @@ function createCostLedger({ service, log }) {
       .filter(event => typeof event?.seq !== 'number' || event.seq >= inherited)
     let seq = -1
     let model = null
+    let provider = null
     for (const event of all) {
       if (typeof event?.seq === 'number' && event.seq > seq) seq = event.seq
-      if (event?.type === 'request/context' && typeof event.data?.model === 'string' && event.data.model !== '') model = event.data.model
+      if (event?.type === 'request/context') {
+        if (typeof event.data?.provider === 'string' && event.data.provider !== '') provider = event.data.provider
+        if (typeof event.data?.model === 'string' && event.data.model !== '') model = event.data.model
+      }
       if (event?.type === 'assistant/message') {
-        const source = event.data?.message?.source?.model
-        if (typeof source === 'string' && source !== '') model = source
+        const source = event.data?.message?.source
+        if (typeof source?.provider === 'string' && source.provider !== '') provider = source.provider
+        if (typeof source?.model === 'string' && source.model !== '') model = source.model
       }
     }
-    return { seq, totals: foldEvents(events), model, inherited }
+    return { seq, totals: foldEvents(events), model, provider, inherited }
   }
 
   /**
@@ -599,37 +604,64 @@ function createCostLedger({ service, log }) {
   }
 
   /**
-   * Sum the current model's totals across every folded Session.
+   * Sum one model across the corpus, split by provider route.
    *
-   * Routes rename the same model, so the total follows the official price row:
-   * every recorded id that prices as the same row counts, and the ids are
-   * reported back so the surface can say what was pooled. A model with no
-   * official row is totalled by exact id — there is no honest way to decide two
-   * unpriced names are the same model.
+   * The price row still decides which ids count as the same model
+   * (`deepseek-v4.1-flash`, `deepseek-flash`, …), but money stays per provider:
+   * the same model on two routes is two different bills, and pooling them hides
+   * which route a figure came from. The active route is the main number; every
+   * other route is summed separately as the peer figure.
    * @param {string} modelId - model id as the route names it.
-   * @returns {{ totals: object, sessions: number, ids: string[], complete: boolean }} the aggregate.
+   * @param {string | null} activeProvider - route owning the current Session.
+   * @returns {{ provider: string | null, totals: object, sessions: number, routes: object[], peer: object, peerSessions: number, ids: string[], complete: boolean }} the aggregate.
    */
-  function modelTotals(modelId) {
-    const totals = emptyTotals()
+  function modelTotals(modelId, activeProvider) {
     const row = priceRowOf(modelId)
     const family = id => {
       const own = priceRowOf(id)
       return row === null ? id === modelId : own === row
     }
+    /** @type {Map<string, { totals: object, sessions: number }>} */
+    const routes = new Map()
     const ids = new Set()
-    let sessions = 0
     for (const entry of folds.values()) {
-      let counted = false
-      for (const [id, values] of Object.entries(entry.totals.models ?? {})) {
-        if (!family(id)) continue
-        ids.add(id)
-        counted = true
-        combineTotals(totals, values)
+      for (const [provider, route] of Object.entries(entry.totals.providers ?? {})) {
+        let hit = false
+        const bucket = routes.get(provider) ?? { totals: emptyTotals(), sessions: 0 }
+        for (const [id, values] of Object.entries(route.models ?? {})) {
+          if (!family(id)) continue
+          ids.add(id)
+          hit = true
+          combineTotals(bucket.totals, values)
+        }
+        if (!hit) continue
+        bucket.sessions += 1
+        routes.set(provider, bucket)
       }
-      if (counted) sessions += 1
+    }
+    const rank = [...routes.entries()].sort((left, right) => right[1].totals.cny - left[1].totals.cny)
+    const provider = activeProvider !== null && routes.has(activeProvider)
+      ? activeProvider
+      : (rank[0]?.[0] ?? activeProvider)
+    const primary = routes.get(provider) ?? { totals: emptyTotals(), sessions: 0 }
+    const peer = emptyTotals()
+    let peerSessions = 0
+    for (const [name, route] of routes) {
+      if (name === provider) continue
+      combineTotals(peer, route.totals)
+      peerSessions += route.sessions
     }
     const covered = coverage.scannedAt !== null && coverage.scanning === false
-    return { totals, sessions, ids: [...ids].sort(), complete: covered }
+    return {
+      provider: provider ?? null,
+      totals: primary.totals,
+      sessions: primary.sessions,
+      routes: rank.map(([name, route]) => ({ provider: name, totals: route.totals, sessions: route.sessions })),
+      peer,
+      peerSessions,
+      ids: [...ids].sort(),
+      complete: covered,
+    }
   }
 
   /**
@@ -647,7 +679,7 @@ function createCostLedger({ service, log }) {
     if (typeof id !== 'string' || typeof event?.seq !== 'number') return
     let entry = folds.get(id)
     if (entry === undefined && event.seq === 0) {
-      entry = { seq: -1, totals: emptyTotals(), model: null, inherited: 0 }
+      entry = { seq: -1, totals: emptyTotals(), model: null, provider: null, inherited: 0 }
       folds.set(id, entry)
     }
     if (entry === undefined) return
@@ -655,28 +687,30 @@ function createCostLedger({ service, log }) {
       stale.add(id)
       return
     }
-    if (event.type === 'request/context' && typeof event.data?.model === 'string' && event.data.model !== '') {
-      entry.model = event.data.model
+    if (event.type === 'request/context') {
+      if (typeof event.data?.provider === 'string' && event.data.provider !== '') entry.provider = event.data.provider
+      if (typeof event.data?.model === 'string' && event.data.model !== '') entry.model = event.data.model
     }
     if (event.type === 'assistant/message') {
-      const source = event.data?.message?.source?.model
-      if (typeof source === 'string' && source !== '') entry.model = source
+      const source = event.data?.message?.source
+      if (typeof source?.provider === 'string' && source.provider !== '') entry.provider = source.provider
+      if (typeof source?.model === 'string' && source.model !== '') entry.model = source.model
     }
     // A call that settled without a visible message (retry, failure, cancel)
     // still burned tokens, and it reports them on its own attempt record.
     const usage = usageOfEvent(event)
     if (usage !== null) {
-      accumulate(entry.totals, { model: entry.model, usage, time: event.time })
+      accumulate(entry.totals, { provider: entry.provider, model: entry.model, usage, time: event.time })
     }
     entry.seq = event.seq
   }
 
   /**
    * Cost block for one snapshot request.
-   * @param {{ sessionId?: string, model?: string }} request - the Session to price and the model to total.
+   * @param {{ sessionId?: string, model?: string, provider?: string }} request - the Session to price, the model to total, and the route it runs on.
    * @returns {Promise<object>} the Client-facing cost block.
    */
-  async function read({ sessionId, model }) {
+  async function read({ sessionId, model, provider }) {
     if (service('sessionQuery') === undefined) {
       return { available: false, reason: 'session-service-missing' }
     }
@@ -686,25 +720,53 @@ function createCostLedger({ service, log }) {
       ? await sessionCost(sessionId)
       : null
     const modelId = typeof model === 'string' && model !== '' ? model : null
-    const aggregate = modelId === null ? null : modelTotals(modelId)
+    const activeProvider = typeof provider === 'string' && provider !== ''
+      ? provider
+      : (session?.provider ?? null)
+    const aggregate = modelId === null ? null : modelTotals(modelId, activeProvider)
     return {
       available: true,
       currency: PRICING.currency,
       price: { version: PRICING.version, source: PRICING.source },
       calendar: { known: isCalendarKnown(Date.now()), years: Object.keys(HOLIDAYS) },
       session,
-      model: modelId === null
-        ? null
-        : {
-          id: modelId,
-          row: priceRowOf(modelId),
-          priced: priceRowOf(modelId) !== null,
-          ids: aggregate.ids,
-          sessions: aggregate.sessions,
-          scanning: !aggregate.complete || coverage.scanning,
-          ...projectTotals(aggregate.totals),
-        },
+      model: aggregate === null ? null : projectModelCost(modelId, aggregate),
       corpus: { ...coverage },
+    }
+  }
+
+  /**
+   * The wire shape of one model's cost: the active route's figure, every route
+   * it ran on, and the peer figure for the same model elsewhere.
+   * @param {string} modelId - model id as the route names it.
+   * @param {object} aggregate - result of {@link modelTotals}.
+   * @returns {object} the Client-facing model cost block.
+   */
+  function projectModelCost(modelId, aggregate) {
+    const main = projectTotals(aggregate.totals)
+    const peer = projectTotals(aggregate.peer)
+    return {
+      id: modelId,
+      provider: aggregate.provider,
+      row: priceRowOf(modelId),
+      priced: priceRowOf(modelId) !== null,
+      ids: aggregate.ids,
+      sessions: aggregate.sessions,
+      scanning: !aggregate.complete || coverage.scanning,
+      cny: main.cny,
+      calls: main.calls,
+      tokens: main.tokens,
+      peak: main.peak,
+      idle: main.idle,
+      routes: aggregate.routes.map(route => ({
+        provider: route.provider,
+        cny: projectTotals(route.totals).cny,
+        calls: route.totals.calls,
+        sessions: route.sessions,
+      })),
+      peer: aggregate.peerSessions === 0
+        ? null
+        : { cny: peer.cny, calls: peer.calls, sessions: aggregate.peerSessions },
     }
   }
 
@@ -729,6 +791,7 @@ function createCostLedger({ service, log }) {
     const projection = projectTotals(totals)
     return {
       id: sessionId,
+      provider: own.provider ?? null,
       descendants: foldedChildren,
       descendantsTotal: children.length,
       // Calls inherited from the parent of a seeded/forked Session were already
@@ -802,6 +865,7 @@ export function apply(ctx, rawConfig = {}) {
         const cost = await ledger.read({
           sessionId: query.get('session') ?? undefined,
           model: query.get('model') ?? undefined,
+          provider,
         })
         sendJson(res, 200, {
           ok: true,
