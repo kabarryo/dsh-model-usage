@@ -52,15 +52,17 @@ window.__ModuleLoader__.load({
 .mu-title-right{display:inline-flex;align-items:center}
 .mu-model{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mu-rule{margin-bottom:10px;border-top:0.5px solid var(--dsw-alias-border-l2)}
-.mu-row{display:grid;grid-template-columns:52px minmax(0,1fr) 32px auto;align-items:center;gap:8px;margin-top:10px}
+.mu-row{display:grid;grid-template-columns:56px minmax(0,1fr) 34px 78px;align-items:center;gap:8px;margin-top:9px}
 .mu-name{color:var(--dsw-alias-label-tertiary)}
+.mu-colhead{color:var(--dsw-alias-label-tertiary);font-size:11px;font-weight:400}
+.mu-status{font-weight:500}
 .mu-bar{position:relative;display:block;height:4px;border-radius:2px;background:var(--dsw-alias-bg-layer-2);overflow:hidden}
 .mu-fill{position:absolute;top:0;bottom:0;left:0;border-radius:2px;background:var(--dsw-alias-brand-primary)}
 .mu-pct{text-align:right;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
 .mu-reset{text-align:right;color:var(--dsw-alias-label-tertiary);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default}
 .mu-note{margin-top:12px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px}
-.mu-cost{margin-top:12px;padding-top:4px;border-top:0.5px solid var(--dsw-alias-border-l2)}
-.mu-cost-row{display:grid;grid-template-columns:60px auto;align-items:baseline;justify-content:start;gap:10px;line-height:22px}
+.mu-cost{margin-top:10px;padding:6px 8px;border-radius:8px;background:var(--dsw-alias-interactive-bg-hover)}
+.mu-cost-row{display:grid;grid-template-columns:56px auto;align-items:baseline;justify-content:start;gap:10px;line-height:21px}
 .mu-cost-row .mu-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mu-cost-val{display:inline-flex;align-items:baseline}
 .mu-cost-val em{font-style:normal;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
@@ -286,18 +288,21 @@ window.__ModuleLoader__.load({
       if (session !== null) {
         rows.push(h(CostRow, { key: 'session', label: '本会话', value: formatCny(session.cny) ?? '—' }))
       }
+      // A first visit folds the whole corpus in the background; the totals grow
+      // while that runs, so they carry a trailing ellipsis until it settles.
+      const pending = model !== null && model.scanning === true ? '…' : ''
       if (model !== null) {
         rows.push(h(CostRow, {
           key: 'model',
           label: '当前模型',
-          value: model.priced === true ? (formatCny(model.cny) ?? '—') : '—',
+          value: `${model.priced === true ? (formatCny(model.cny) ?? '—') : '—'}${pending}`,
         }))
         const peer = model.peer
         if (model.priced === true && peer !== null && peer !== undefined) {
           rows.push(h(CostRow, {
             key: 'all',
             label: '全局合计',
-            value: formatCny(model.cny + peer.cny) ?? '—',
+            value: `${formatCny(model.cny + peer.cny) ?? '—'}${pending}`,
           }))
         }
       }
@@ -628,8 +633,9 @@ window.__ModuleLoader__.load({
         },
         h('div', { className: 'mu-title' },
           h('span', { className: 'mu-model', title: active?.label ?? undefined }, modelName),
-          h('span', { className: exhausted ? 'mu-t-danger' : undefined },
-            meterless ? '仅费用' : (exhausted ? '⚠ 已用完' : '额度'))),
+          h('span', {
+            className: meterless || exhausted ? 'mu-status' : 'mu-colhead',
+          }, meterless ? '仅费用' : (exhausted ? '⚠ 已用完' : '重置时间'))),
         h('div', { className: 'mu-rule', 'aria-hidden': 'true' }),
         meterless
           ? null
