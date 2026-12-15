@@ -61,8 +61,8 @@ window.__ModuleLoader__.load({
 .mu-pct{text-align:right;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
 .mu-sub{margin:2px 0 0 64px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:15px;cursor:default}
 .mu-note{margin-top:12px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px}
-.mu-cost{margin-top:10px;padding:6px 8px;border-radius:8px;background:var(--dsw-alias-interactive-bg-hover)}
-.mu-cost-row{display:grid;grid-template-columns:56px auto;align-items:baseline;justify-content:start;gap:10px;line-height:21px}
+.mu-cost{margin:10px -16px 0;padding:7px 16px;background:var(--dsw-alias-interactive-bg-hover)}
+.mu-cost-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;line-height:21px}
 .mu-cost-row .mu-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mu-cost-val{display:inline-flex;align-items:baseline}
 .mu-cost-val em{font-style:normal;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
