@@ -1,19 +1,21 @@
 {
   "name": "dsh-model-usage",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "DSH 输入框下方的订阅额度 pill：显示 opencode-go 的 5 小时 / 本周 / 本月用量与重置时间。",
+  "description": "DSH 输入框下方的订阅额度与费用 pill：5 小时 / 本周 / 本月用量，以及按 DS 官方价目参考计价的本会话费用与当前模型累计费用。",
   "exports": {
     ".": "./index.js",
     "./usage": "./usage.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./cost": "./cost.js"
   },
   "files": [
     "index.js",
     "usage.js",
+    "cost.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
@@ -61,7 +63,8 @@
     "url": "https://github.com/kabarryo/dsh-model-usage/issues"
   },
   "scripts": {
-    "test": "node --test test/usage.test.mjs test/tier.test.mjs",
-    "check:wiring": "node scripts/client-wiring.mjs"
+    "test": "node --test test/usage.test.mjs test/tier.test.mjs test/cost.test.mjs",
+    "check:wiring": "node scripts/client-wiring.mjs",
+    "check:cost": "node scripts/cost-check.mjs"
   }
 }

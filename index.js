@@ -18,6 +18,10 @@
  *    number), which marks the meter dirty.
  *  - A route maps to exactly one meter, and one meter owns exactly one key, so
  *    switching to a model served by another route switches credentials too.
+ *  - Cost rides the Session log, not the provider: every `assistant/message`
+ *    carries the step's token buckets and the model that produced it, so the
+ *    same snapshot prices the running Session and the current model's whole
+ *    history at the official DeepSeek rate list (`cost.js`).
  *
  * @module dsh-model-usage
  */
@@ -30,6 +34,7 @@ import { fileURLToPath } from 'node:url'
 
 import z from '@deepseek-ai/schemastery'
 import { compareVersion, describeRelease, meterForProvider, normalizeMeters, parseUsagePayload, usageUrl, UsageFailure } from './usage.js'
+import { HOLIDAYS, PRICING, accumulate, combineTotals, emptyTotals, foldEvents, isCalendarKnown, priceRowOf, projectTotals } from './cost.js'
 
 export const name = 'dsh-model-usage'
 
@@ -410,6 +415,316 @@ function createUpdater({ rootDir, version, repo, intervalMs, stateFile, log }) {
   return { status, check, applyUpdate }
 }
 
+/** How long one corpus listing stays fresh before it is rebuilt. */
+const LISTING_TTL_MS = 30_000
+
+/** Upper bound on the Sessions one descendant walk will fold. */
+const MAX_DESCENDANTS = 64
+
+/**
+ * Session-log cost ledger.
+ *
+ * Cost is not a provider number: it is derived from the durable log, so the
+ * fold walks `assistant/message` events (each carries its own `usage` and the
+ * model that produced it) and prices them with the official rate list.
+ *
+ * Three layers, cheapest first:
+ *  1. `folds` — one totals record per Session, keyed by the seq it has folded
+ *     through. Live events advance it in place, so a running turn costs one
+ *     accumulator update per step instead of a log read.
+ *  2. `listing` — the corpus index (`listSessions`): Session ids and parent
+ *     links, rebuilt at most every {@link LISTING_TTL_MS}. It answers both
+ *     "which Sessions exist" and "which descend from this one".
+ *  3. Background fill — Sessions the fold has never seen are read once, in the
+ *     background, so the first paint shows the running Session immediately and
+ *     the machine-wide model total converges within a few seconds.
+ * @param {object} options - ledger options.
+ * @param {(name: string) => any} options.service - optional-service resolver.
+ * @param {(message: string, error?: unknown) => void} options.log - diagnostics sink.
+ * @returns {{ noteEvent: Function, read: Function }} the ledger face.
+ */
+function createCostLedger({ service, log }) {
+  /** @type {Map<string, { seq: number, totals: object }>} */
+  const folds = new Map()
+  /** @type {Map<string, string | null>} */
+  const parents = new Map()
+  /** @type {Set<string>} */
+  const stale = new Set()
+  let listingAt = 0
+  let listing = null
+  let filling = null
+  let coverage = { sessions: 0, skipped: 0, scannedAt: null, scanning: false }
+
+  /**
+   * Fold one persisted or live Session log through its last event.
+   * @param {string} id - Session id.
+   * @param {object} sessionQuery - the corpus service.
+   * @returns {Promise<{ seq: number, totals: object } | null>} the fold, or null.
+   */
+  async function foldSession(id, sessionQuery) {
+    let snapshot
+    try {
+      snapshot = await sessionQuery.readSession(id)
+    } catch (error) {
+      log(`[dsh-model-usage] cost: cannot read session ${id}`, error)
+      return null
+    }
+    // A forked Session carries a copied prefix of its parent's log; those calls
+    // were already paid for by the parent, so only own events are priced here.
+    const inherited = typeof snapshot?.inheritedEventCount === 'number' ? snapshot.inheritedEventCount : 0
+    const events = (Array.isArray(snapshot?.events) ? snapshot.events : [])
+      .filter(event => typeof event?.seq !== 'number' || event.seq >= inherited)
+    let seq = -1
+    for (const event of Array.isArray(snapshot?.events) ? snapshot.events : []) {
+      if (typeof event?.seq === 'number' && event.seq > seq) seq = event.seq
+    }
+    return { seq, totals: foldEvents(events) }
+  }
+
+  /**
+   * Rebuild the corpus index when it went stale.
+   * @returns {Promise<Array<{ header: { id?: string, parentSession?: string } }>>} the Session records.
+   */
+  async function refreshListing() {
+    if (listing !== null && Date.now() - listingAt < LISTING_TTL_MS) return listing
+    const sessionQuery = service('sessionQuery')
+    if (sessionQuery === undefined) return listing ?? []
+    try {
+      const records = await sessionQuery.listSessions()
+      listing = Array.isArray(records) ? records : []
+      listingAt = Date.now()
+      parents.clear()
+      for (const record of listing) {
+        const id = record?.header?.id
+        if (typeof id !== 'string') continue
+        const parent = record?.header?.parentSession
+        parents.set(id, typeof parent === 'string' ? parent : null)
+      }
+    } catch (error) {
+      log('[dsh-model-usage] cost: cannot list sessions', error)
+      listing = listing ?? []
+    }
+    return listing
+  }
+
+  /**
+   * Read every Session the fold has not covered yet, one at a time so a large
+   * corpus cannot starve the request loop, and record coverage either way.
+   * @returns {Promise<void>} settles when this fill finished.
+   */
+  function fill() {
+    if (filling !== null) return filling
+    filling = (async () => {
+      const sessionQuery = service('sessionQuery')
+      if (sessionQuery === undefined) return
+      coverage = { ...coverage, scanning: true }
+      const records = await refreshListing()
+      let skipped = 0
+      for (const record of records) {
+        const id = record?.header?.id
+        if (typeof id !== 'string') continue
+        const known = folds.get(id)
+        if (known !== undefined && !stale.has(id)) continue
+        const folded = await foldSession(id, sessionQuery)
+        if (folded === null) {
+          skipped += 1
+          continue
+        }
+        folds.set(id, folded)
+        stale.delete(id)
+      }
+      coverage = { sessions: folds.size, skipped, scannedAt: Date.now(), scanning: false }
+    })().catch((error) => {
+      coverage = { ...coverage, scanning: false }
+      log('[dsh-model-usage] cost: corpus scan failed', error)
+    }).finally(() => { filling = null })
+    return filling
+  }
+
+  /**
+   * The fold for one Session, refreshing it when the live log moved past the
+   * seq it covers (a missed event, or a Session opened after the last scan).
+   * @param {string} id - Session id.
+   * @returns {Promise<object | null>} totals for that Session alone.
+   */
+  async function sessionTotals(id) {
+    const sessionQuery = service('sessionQuery')
+    if (sessionQuery === undefined) return null
+    const sessions = service('sessions')
+    const live = sessions?.get?.(id)
+    const entry = folds.get(id)
+    // `Session.seq` is the next seq (the log length), so a fold that reached the
+    // last committed event satisfies `live.seq === entry.seq + 1`.
+    const covered = entry !== undefined && !stale.has(id)
+      && (live === undefined || live.seq === entry.seq + 1)
+    if (covered) return entry.totals
+    const folded = await foldSession(id, sessionQuery)
+    if (folded === null) return entry?.totals ?? null
+    folds.set(id, folded)
+    stale.delete(id)
+    return folded.totals
+  }
+
+  /**
+   * Every Session derived from one Session, breadth first.
+   * @param {string} rootId - the owning Session id.
+   * @returns {string[]} descendant ids, capped at {@link MAX_DESCENDANTS}.
+   */
+  function descendantsOf(rootId) {
+    const children = new Map()
+    for (const [id, parent] of parents) {
+      if (parent === null) continue
+      const bucket = children.get(parent) ?? []
+      bucket.push(id)
+      children.set(parent, bucket)
+    }
+    const found = []
+    const queue = [rootId]
+    while (queue.length > 0 && found.length < MAX_DESCENDANTS) {
+      const current = queue.shift()
+      for (const child of children.get(current) ?? []) {
+        found.push(child)
+        queue.push(child)
+        if (found.length >= MAX_DESCENDANTS) break
+      }
+    }
+    return found
+  }
+
+  /**
+   * Sum the current model's totals across every folded Session.
+   *
+   * Routes rename the same model, so the total follows the official price row:
+   * every recorded id that prices as the same row counts, and the ids are
+   * reported back so the surface can say what was pooled. A model with no
+   * official row is totalled by exact id — there is no honest way to decide two
+   * unpriced names are the same model.
+   * @param {string} modelId - model id as the route names it.
+   * @returns {{ totals: object, sessions: number, ids: string[], complete: boolean }} the aggregate.
+   */
+  function modelTotals(modelId) {
+    const totals = emptyTotals()
+    const row = priceRowOf(modelId)
+    const family = id => {
+      const own = priceRowOf(id)
+      return row === null ? id === modelId : own === row
+    }
+    const ids = new Set()
+    let sessions = 0
+    for (const entry of folds.values()) {
+      let counted = false
+      for (const [id, values] of Object.entries(entry.totals.models ?? {})) {
+        if (!family(id)) continue
+        ids.add(id)
+        counted = true
+        combineTotals(totals, values)
+      }
+      if (counted) sessions += 1
+    }
+    const covered = coverage.scannedAt !== null && coverage.scanning === false
+    return { totals, sessions, ids: [...ids].sort(), complete: covered }
+  }
+
+  /**
+   * Advance one Session's fold with a live event.
+   *
+   * The seq continuity check is the whole safety story: a fold that covers the
+   * event before this one can take it; anything else marks the Session stale so
+   * the next read refolds from the log instead of double counting.
+   * @param {object} session - the emitting Session.
+   * @param {object} event - the committed event.
+   * @returns {void}
+   */
+  function noteEvent(session, event) {
+    const id = session?.id
+    if (typeof id !== 'string' || typeof event?.seq !== 'number') return
+    let entry = folds.get(id)
+    if (entry === undefined && event.seq === 0) {
+      entry = { seq: -1, totals: emptyTotals() }
+      folds.set(id, entry)
+    }
+    if (entry === undefined) return
+    if (entry.seq + 1 !== event.seq) {
+      stale.add(id)
+      return
+    }
+    if (event.type === 'assistant/message') {
+      accumulate(entry.totals, {
+        model: event.data?.message?.source?.model,
+        usage: event.data?.usage,
+        time: event.time,
+      })
+    }
+    entry.seq = event.seq
+  }
+
+  /**
+   * Cost block for one snapshot request.
+   * @param {{ sessionId?: string, model?: string }} request - the Session to price and the model to total.
+   * @returns {Promise<object>} the Client-facing cost block.
+   */
+  async function read({ sessionId, model }) {
+    if (service('sessionQuery') === undefined) {
+      return { available: false, reason: 'session-service-missing' }
+    }
+    await refreshListing()
+    void fill()
+    const session = typeof sessionId === 'string' && sessionId !== ''
+      ? await sessionCost(sessionId)
+      : null
+    const modelId = typeof model === 'string' && model !== '' ? model : null
+    const aggregate = modelId === null ? null : modelTotals(modelId)
+    return {
+      available: true,
+      currency: PRICING.currency,
+      price: { version: PRICING.version, source: PRICING.source },
+      calendar: { known: isCalendarKnown(Date.now()), years: Object.keys(HOLIDAYS) },
+      session,
+      model: modelId === null
+        ? null
+        : {
+          id: modelId,
+          row: priceRowOf(modelId),
+          priced: priceRowOf(modelId) !== null,
+          ids: aggregate.ids,
+          sessions: aggregate.sessions,
+          scanning: !aggregate.complete || coverage.scanning,
+          ...projectTotals(aggregate.totals),
+        },
+      corpus: { ...coverage },
+    }
+  }
+
+  /**
+   * One Session's own cost plus everything derived from it.
+   * @param {string} sessionId - Session id.
+   * @returns {Promise<object>} cost block for that Session.
+   */
+  async function sessionCost(sessionId) {
+    const own = await sessionTotals(sessionId)
+    if (own === null) return null
+    const totals = emptyTotals()
+    combineTotals(totals, own)
+    const children = descendantsOf(sessionId)
+    let foldedChildren = 0
+    for (const child of children) {
+      const childTotals = await sessionTotals(child)
+      if (childTotals === null) continue
+      combineTotals(totals, childTotals)
+      foldedChildren += 1
+    }
+    const projection = projectTotals(totals)
+    return {
+      id: sessionId,
+      descendants: foldedChildren,
+      descendantsTotal: children.length,
+      ...projection,
+    }
+  }
+
+  return { noteEvent, read }
+}
+
 /**
  * Activate the Host half: two routes, one event listener.
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
@@ -438,6 +753,8 @@ export function apply(ctx, rawConfig = {}) {
     stateFile: join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'model-usage', 'update-check.json'),
     log,
   })
+  const service = name => (typeof ctx.get === 'function' ? ctx.get(name) : undefined)
+  const ledger = createCostLedger({ service, log })
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -464,6 +781,12 @@ export function apply(ctx, rawConfig = {}) {
         // Interval-guarded: the first poll of a stale window starts one check
         // in the background, every later poll returns before the network.
         void updater.check(false)
+        // Cost is local arithmetic over the Session log; a missing service
+        // degrades to `available: false` rather than failing the snapshot.
+        const cost = await ledger.read({
+          sessionId: query.get('session') ?? undefined,
+          model: query.get('model') ?? undefined,
+        })
         sendJson(res, 200, {
           ok: true,
           now: Date.now(),
@@ -472,6 +795,7 @@ export function apply(ctx, rawConfig = {}) {
           fetchedAt: entry.fetchedAt,
           error: entry.error,
           update: updater.status(),
+          cost,
         })
       } catch (error) {
         log('[dsh-model-usage] snapshot failed', error)
@@ -513,6 +837,9 @@ export function apply(ctx, rawConfig = {}) {
   // A finished turn almost always moved the counter; refresh lazily on the next
   // poll instead of pushing a request for every step.
   ctx.on('session/event', (session, event) => {
+    // Cost folds every event: the seq continuity check needs the whole stream,
+    // and only `assistant/message` actually contributes tokens.
+    ledger.noteEvent(session, event)
     if (event?.type !== 'assistant/message') return
     hub.markDirty(event.data?.message?.source?.provider)
   })

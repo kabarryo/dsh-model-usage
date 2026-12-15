@@ -3,11 +3,16 @@
  *
  * One pill in `conversation.composer.dock`, beside the shipped stats pills:
  *
- *     5H 14% · W 18% · M 23%
+ *     5H 14% · W 18% · M 23% · ¥4.90
  *
  * Clicking it opens the same menu-surface dialog the shipped stat pills use.
  * The numbers arrive from the Host half's loopback route; nothing here knows
  * the API key, and no request leaves the machine.
+ *
+ * The trailing figure is this Session's cost, priced by the Host from the
+ * Session log at the official DeepSeek rate list; the dialog adds the current
+ * model's whole-machine total. Cost is a reference figure, not the
+ * subscription's actual charge, and the footnote says so.
  *
  * Refresh model: poll every 3 s while the page is visible. The Host refreshes
  * upstream on its own TTL plus a dirty flag raised by `assistant/message`, so a
@@ -52,6 +57,12 @@ window.__ModuleLoader__.load({
 .mu-pct{text-align:right;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
 .mu-reset{margin:2px 0 0 66px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px}
 .mu-note{margin-top:12px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px}
+.mu-cost{margin-top:12px;padding-top:10px;border-top:0.5px solid var(--dsw-alias-border-l2)}
+.mu-cost-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;line-height:20px}
+.mu-cost-row .mu-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mu-cost-row em{font-style:normal;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
+.mu-cost-sub{margin:1px 0 6px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px}
+.mu-cost-sub:last-of-type{margin-bottom:0}
 .mu-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;color:var(--dsw-alias-label-tertiary);font-size:11px}
 .mu-btn{border:0;padding:0;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;font-size:11px;cursor:pointer}
 .mu-btn:hover{text-decoration:underline}
@@ -193,6 +204,91 @@ window.__ModuleLoader__.load({
         return isExhausted(row.value) ? `${row.short} ${percent}%，已用完` : `${row.short} ${percent}%`
       })
       return `模型额度：${parts.join('，')}`
+    }
+
+    /**
+     * CNY amount at a fixed precision.
+     * @param {number} value - amount in yuan.
+     * @param {number} [digits] - decimals to keep.
+     * @returns {string | null} text, or null when the amount is not a number.
+     */
+    function formatCny(value, digits = 2) {
+      if (!Number.isFinite(value)) return null
+      return `¥${value.toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
+    }
+
+    /**
+     * Short CNY amount for the pill: above 100 yuan the cents are noise.
+     * @param {number} value - amount in yuan.
+     * @returns {string | null} text, or null when the amount is not a number.
+     */
+    function formatCnyShort(value) {
+      if (!Number.isFinite(value)) return null
+      if (value >= 100) return `¥${Math.round(value).toLocaleString('zh-CN')}`
+      return formatCny(value)
+    }
+
+    /**
+     * Thousands-separated integer count.
+     * @param {number} value - count.
+     * @returns {string} display text.
+     */
+    function formatCount(value) {
+      return Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—'
+    }
+
+    /**
+     * What one Session's figure covers.
+     * @param {{ calls: number, descendants: number }} session - session cost.
+     * @returns {string} the sub-line.
+     */
+    function sessionCostNote(session) {
+      const parts = [`${formatCount(session.calls)} 次调用`]
+      if (session.descendants > 0) parts.push(`${session.descendants} 个子任务`)
+      return parts.join(' · ')
+    }
+
+    /**
+     * What the model's total covers.
+     * @param {{ id: string, ids: string[], sessions: number, priced: boolean, scanning: boolean }} model - model total.
+     * @returns {string} the sub-line.
+     */
+    function modelCostNote(model) {
+      const parts = [model.id, `本机 ${formatCount(model.sessions)} 个会话`]
+      if (Array.isArray(model.ids) && model.ids.length > 1) parts.push(`同档 ${model.ids.length} 个 id`)
+      if (model.priced !== true) parts.push('非 DeepSeek 价目，未计价')
+      if (model.scanning === true) parts.push('统计中…')
+      return parts.join(' · ')
+    }
+
+    /**
+     * Cost block: this Session, then the current model's whole-machine total.
+     * @param {{ cost: object | null }} props - the snapshot's cost block.
+     * @returns {object | null} the section, or null when cost is unavailable.
+     */
+    function CostSection(props) {
+      const cost = props?.cost ?? null
+      if (cost === null || cost.available !== true) return null
+      const session = cost.session ?? null
+      const model = cost.model ?? null
+      const shown = [
+        session === null ? null : h(React.Fragment, { key: 'session' },
+          h('div', { className: 'mu-cost-row' },
+            h('span', { className: 'mu-name' }, '本会话费用'),
+            h('em', null, formatCny(session.cny) ?? '—')),
+          h('div', { className: 'mu-cost-sub' }, sessionCostNote(session))),
+        model === null ? null : h(React.Fragment, { key: 'model' },
+          h('div', { className: 'mu-cost-row' },
+            h('span', { className: 'mu-name' }, '当前模型累计'),
+            h('em', null, model.priced === true ? (formatCny(model.cny) ?? '—') : '—')),
+          h('div', { className: 'mu-cost-sub' }, modelCostNote(model))),
+      ].filter(part => part !== null)
+      if (shown.length === 0) return null
+      return h('div', { className: 'mu-cost' },
+        shown,
+        h('div', { className: 'mu-note' },
+          `按 DeepSeek 官方价目（${cost.price?.version ?? '—'}）参考计价，非本订阅实际扣费；`,
+          '工作日 9–12、14–18 为高峰价'))
     }
 
     /**
@@ -343,6 +439,8 @@ window.__ModuleLoader__.load({
       // pending selection is what the next request will use.
       const selection = useProjection('modelSelection')
       const provider = selection?.next?.provider ?? selection?.lastUsed?.provider ?? null
+      const sessionModel = selection?.next?.model ?? selection?.lastUsed?.model ?? null
+      const sessionId = typeof props.sessionId === 'string' && props.sessionId !== '' ? props.sessionId : null
 
       const [snapshot, setSnapshot] = useState(null)
       const [nonce, setNonce] = useState(0)
@@ -368,6 +466,10 @@ window.__ModuleLoader__.load({
           try {
             const query = new URLSearchParams()
             if (typeof provider === 'string' && provider !== '') query.set('provider', provider)
+            // The cost figures ride the same poll: the Host prices this Session
+            // from its log and totals the selected model across the machine.
+            if (sessionId !== null) query.set('session', sessionId)
+            if (typeof sessionModel === 'string' && sessionModel !== '') query.set('model', sessionModel)
             if (forceNext) query.set('force', '1')
             forceNext = false
             const response = await fetch(`${ENDPOINT}?${query.toString()}`, { cache: 'no-store' })
@@ -381,7 +483,7 @@ window.__ModuleLoader__.load({
           alive = false
           if (timer !== null) clearTimeout(timer)
         }
-      }, [provider, nonce])
+      }, [provider, sessionModel, sessionId, nonce])
 
       // Countdowns only tick while the dialog is open.
       useEffect(() => {
@@ -428,13 +530,45 @@ window.__ModuleLoader__.load({
       const exhausted = rows.some(row => isExhausted(row.value))
       const loading = snapshot === null
       const failed = snapshot?.ok === false || (snapshot?.error !== undefined && snapshot?.error !== null)
+      const cost = snapshot?.cost ?? null
+      const sessionCost = cost?.available === true ? (cost.session ?? null) : null
+      const costText = sessionCost === null ? null : formatCnyShort(sessionCost.cny)
+      // A route without a metered subscription still has a cost: show the pill
+      // with the figure alone rather than hiding the feature behind a meter.
+      const meterless = active === null
 
-      if (loading || active === null) return null
+      if (loading) return null
+      if (meterless && costText === null) return null
 
       const refresh = () => { setNonce(value => value + 1) }
-      const ariaLabel = usage === null
-        ? `模型额度不可用：${snapshot?.error?.message ?? '暂无数据'}`
-        : summaryOf(rows)
+      const ariaLabel = meterless
+        ? `本会话费用 ${costText ?? '未知'}`
+        : usage === null
+          ? `模型额度不可用：${snapshot?.error?.message ?? '暂无数据'}`
+          : `${summaryOf(rows)}${costText === null ? '' : `，本会话 ${costText}`}`
+
+      /** Pill segments: windows first (the shipped reading), cost last. */
+      const segments = []
+      if (meterless) {
+        // no quota reading on this route
+      } else if (usage === null) {
+        segments.push(h('span', { key: 'usage', className: failed ? 'mu-t-danger' : undefined }, '额度 —'))
+      } else {
+        for (const [index, row] of rows.entries()) {
+          if (index > 0) segments.push(h('span', { key: `${row.key}-sep`, className: 'mu-sep', 'aria-hidden': 'true' }, '·'))
+          segments.push(h('span', {
+            key: row.key,
+            className: toneClass(isExhausted(row.value) ? 'danger' : tierOf(row.value?.percent ?? NaN)) || undefined,
+          },
+          row.short,
+          ' ',
+          row.value === null ? '—' : `${Math.round(row.value.percent)}%`))
+        }
+      }
+      if (costText !== null) {
+        segments.push(h('span', { key: 'cost-sep', className: 'mu-sep', 'aria-hidden': 'true' }, '·'))
+        segments.push(h('span', { key: 'cost', title: '本会话费用（按 DS 官方价目参考）' }, costText))
+      }
 
       const pill = h('button', {
         type: 'button',
@@ -443,7 +577,7 @@ window.__ModuleLoader__.load({
         'aria-haspopup': 'dialog',
         'aria-expanded': open,
         'aria-label': ariaLabel,
-        title: active.label,
+        title: meterless ? '本会话费用' : active.label,
         onClick: () => { setOpen(value => !value) },
       },
       exhausted
@@ -457,16 +591,7 @@ window.__ModuleLoader__.load({
             fill: 'currentColor',
           }),
           h('path', { d: 'M3 3.4l4.3 4.3-1.3 1.3L1.7 4.7z', fill: 'currentColor' })),
-      usage === null
-        ? h('span', { className: failed ? 'mu-t-danger' : undefined }, '额度 —')
-        : rows.map((row, index) => h(React.Fragment, { key: row.key },
-          index > 0 ? h('span', { className: 'mu-sep', 'aria-hidden': 'true' }, '·') : null,
-          h('span', {
-            className: toneClass(isExhausted(row.value) ? 'danger' : tierOf(row.value?.percent ?? NaN)) || undefined,
-          },
-          row.short,
-          ' ',
-          row.value === null ? '—' : `${Math.round(row.value.percent)}%`))))
+      segments)
 
       if (!open) return pill
 
@@ -481,19 +606,21 @@ window.__ModuleLoader__.load({
           ref: panelRef,
           className: 'mu-panel',
           role: 'dialog',
-          'aria-label': `${active.label} 订阅额度`,
+          'aria-label': meterless ? '本会话费用' : `${active.label} 订阅额度`,
           style: pos === null
             ? { left: 12, bottom: 12, width: 320, visibility: 'hidden' }
             : { left: pos.left, bottom: pos.bottom, width: pos.width },
         },
         h('div', { className: 'mu-title' },
-          h('span', null, active.label),
+          h('span', null, meterless ? '模型用量' : active.label),
           h('span', { className: exhausted ? 'mu-t-danger' : undefined },
-            exhausted ? '⚠ 已用完' : '订阅额度')),
+            meterless ? '仅费用' : (exhausted ? '⚠ 已用完' : '订阅额度'))),
         h('div', { className: 'mu-rule', 'aria-hidden': 'true' }),
-        usage === null
-          ? h('div', { className: 'mu-error' }, snapshot?.error?.message ?? '暂时无法获取用量')
-          : rows.map((row) => {
+        meterless
+          ? h('div', { className: 'mu-note' }, '当前路由没有订阅用量数据，仅显示会话日志里的费用')
+          : usage === null
+            ? h('div', { className: 'mu-error' }, snapshot?.error?.message ?? '暂时无法获取用量')
+            : rows.map((row) => {
             const spent = isExhausted(row.value)
             const rowTone = spent ? 'danger' : tierOf(row.value?.percent ?? NaN)
             const clock = formatClock(row.value?.resetsAt ?? null)
@@ -520,10 +647,13 @@ window.__ModuleLoader__.load({
               h('div', { className: `mu-reset ${rowTone === 'danger' ? 'mu-t-danger' : ''}`.trim() },
                 row.value === null ? '无数据' : reset))
           }),
-        h('div', { className: 'mu-note' }, '订阅级用量，不区分模型；数据来自用量端点'),
+        meterless ? null : h('div', { className: 'mu-note' }, '订阅级用量，不区分模型；数据来自用量端点'),
+        h(CostSection, { cost }),
         updateRow(update),
         h('div', { className: 'mu-foot' },
-          h('span', null, age === null ? '尚未成功获取' : `更新于 ${age < 60 ? `${age} 秒前` : `${Math.round(age / 60)} 分钟前`}`),
+          h('span', null, meterless
+            ? '费用来自本机会话日志'
+            : age === null ? '尚未成功获取' : `更新于 ${age < 60 ? `${age} 秒前` : `${Math.round(age / 60)} 分钟前`}`),
           h('button', { type: 'button', className: 'mu-btn', onClick: refresh }, '刷新'))), document.body))
     }
 
