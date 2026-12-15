@@ -50,23 +50,21 @@ window.__ModuleLoader__.load({
 .mu-panel{position:fixed;z-index:1100;box-sizing:border-box;padding:16px;border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);box-shadow:var(--dsw-elevation-prominent);font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);cursor:default}
 .mu-title{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin-bottom:8px;color:var(--dsw-alias-label-primary);font-weight:500}
 .mu-title-right{display:inline-flex;align-items:center}
+.mu-model{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mu-rule{margin-bottom:10px;border-top:0.5px solid var(--dsw-alias-border-l2)}
-.mu-row{display:grid;grid-template-columns:52px minmax(0,1fr) 34px 62px;align-items:center;gap:8px;margin-top:10px}
+.mu-row{display:grid;grid-template-columns:52px minmax(0,1fr) 32px auto;align-items:center;gap:8px;margin-top:10px}
 .mu-name{color:var(--dsw-alias-label-tertiary)}
 .mu-bar{position:relative;display:block;height:4px;border-radius:2px;background:var(--dsw-alias-bg-layer-2);overflow:hidden}
 .mu-fill{position:absolute;top:0;bottom:0;left:0;border-radius:2px;background:var(--dsw-alias-brand-primary)}
 .mu-pct{text-align:right;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
-.mu-reset{text-align:right;color:var(--dsw-alias-label-tertiary);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.mu-reset{text-align:right;color:var(--dsw-alias-label-tertiary);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default}
 .mu-note{margin-top:12px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px}
 .mu-cost{margin-top:12px;padding-top:4px;border-top:0.5px solid var(--dsw-alias-border-l2)}
-.mu-cost-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;line-height:22px}
+.mu-cost-row{display:grid;grid-template-columns:60px auto;align-items:baseline;justify-content:start;gap:10px;line-height:22px}
 .mu-cost-row .mu-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mu-cost-val{display:inline-flex;align-items:baseline;gap:2px}
+.mu-cost-val{display:inline-flex;align-items:baseline}
 .mu-cost-val em{font-style:normal;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
-/* 提示：! / ? 图标自带原生 title 提示，悬停即显示，不占版面 */
-.mu-hint-btn{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;margin-left:2px;padding:0;border-radius:50%;color:var(--dsw-alias-label-tertiary);font-size:10px;line-height:1;cursor:help}
-.mu-hint-slot{display:inline-block;width:16px}
-.mu-hint-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
+
 .mu-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;color:var(--dsw-alias-label-tertiary);font-size:11px}
 .mu-btn{border:0;padding:0;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;font-size:11px;cursor:pointer}
 .mu-btn:hover{text-decoration:underline}
@@ -197,9 +195,9 @@ window.__ModuleLoader__.load({
       const days = Math.floor(minutes / 1_440)
       const hours = Math.floor((minutes % 1_440) / 60)
       const rest = minutes % 60
-      if (days > 0) return `还剩 ${days} 天 ${hours} 小时`
-      if (hours > 0) return `还剩 ${hours} 小时 ${rest} 分`
-      return `还剩 ${Math.max(1, rest)} 分`
+      if (days > 0) return `${days} 天 ${hours} 小时`
+      if (hours > 0) return `${hours} 小时 ${rest} 分`
+      return `${Math.max(1, rest)} 分`
     }
 
     /**
@@ -239,15 +237,6 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Thousands-separated integer count.
-     * @param {number} value - count.
-     * @returns {string} display text.
-     */
-    function formatCount(value) {
-      return Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—'
-    }
-
-    /**
      * A button inside the portaled panel.
      *
      * The panel lives in a portal outside this plugin's React root, so React's
@@ -272,55 +261,19 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * A folded-away explanation, shown as the browser's own tooltip.
-     *
-     * The panel lives in a portal outside this plugin's React root, where
-     * delegated handlers do not fire reliably; a native `title` needs no
-     * handler, works on hover everywhere, and is exposed to accessibility
-     * tooling as the element's help text.
-     * @param {{ glyph?: string, label?: string, lines?: string[] }} props - icon, accessible name, explanation lines.
-     * @returns {object | null} the icon, or null when there is nothing to say.
-     */
-    function Hint(props) {
-      const lines = (props?.lines ?? []).filter(line => typeof line === 'string' && line !== '')
-      // Keep the value column aligned even when a row has nothing to explain.
-      if (lines.length === 0) return h('span', { className: 'mu-hint-slot', 'aria-hidden': 'true' })
-      return h('span', {
-        className: 'mu-hint-btn',
-        role: 'img',
-        tabIndex: 0,
-        'aria-label': `${props.label ?? '说明'}：${lines.join('；')}`,
-        title: lines.join('\n'),
-      }, props.glyph ?? '?')
-    }
-
-    /**
-     * Per-route figures for one Session, most expensive first.
-     * @param {object} providers - provider name → projected cost window.
-     * @returns {string[]} one line per route, empty when only one route ran.
-     */
-    function routeLines(providers) {
-      const entries = Object.entries(providers ?? {}).sort((left, right) => right[1].cny - left[1].cny)
-      if (entries.length < 2) return []
-      return entries.map(([provider, route]) => `${provider} ${formatCny(route.cny)}`)
-    }
-
-    /**
-     * One cost row: a short label, the figure, and its hint.
-     * @param {{ label: string, value: string, glyph: string, lines: string[] }} props - row content.
+     * One cost row: a label and its figure, side by side.
+     * @param {{ label: string, value: string }} props - row content.
      * @returns {object} the row.
      */
     function CostRow(props) {
       return h('div', { className: 'mu-cost-row' },
         h('span', { className: 'mu-name' }, props.label),
-        h('span', { className: 'mu-cost-val' },
-          h('em', null, props.value),
-          h(Hint, { glyph: props.glyph, label: props.label, lines: props.lines })))
+        h('span', { className: 'mu-cost-val' }, h('em', null, props.value)))
     }
 
     /**
-     * Cost rows: this Session, the active model on its route, and the same model
-     * elsewhere. Numbers only; every qualifier sits behind a hint.
+     * Cost rows: this Session, the active model on its route, and the model's
+     * machine-wide total across every provider.
      * @param {{ cost: object | null }} props - the snapshot's cost block.
      * @returns {object | null} the section, or null when cost is unavailable.
      */
@@ -331,47 +284,22 @@ window.__ModuleLoader__.load({
       const model = cost.model ?? null
       const rows = []
       if (session !== null) {
-        // Only facts the number does not already say; a lone call count is not
-        // worth an icon, so the hint appears only when it explains something.
-        const lines = []
-        if (session.descendants > 0) lines.push(`含 ${session.descendants} 个子任务`)
-        lines.push(...routeLines(session.providers))
-        if (session.inherited > 0) lines.push('已扣除继承上下文（父会话已付费）')
-        rows.push(h(CostRow, {
-          key: 'session',
-          label: '本会话',
-          value: formatCny(session.cny) ?? '—',
-          glyph: '!',
-          lines,
-        }))
+        rows.push(h(CostRow, { key: 'session', label: '本会话', value: formatCny(session.cny) ?? '—' }))
       }
       if (model !== null) {
-        const lines = [`${model.provider ?? '未知路由'} · ${model.id}`]
-        const ids = Array.isArray(model.ids) ? model.ids.length : 1
-        lines.push(`本机 ${formatCount(model.sessions)} 个会话${ids > 1 ? ` · 同档 ${ids} 个 id` : ''}`)
-        if (model.priced !== true) lines.push('该模型不在 DeepSeek 官方价目内，未计价')
-        if (model.scanning === true) lines.push('统计中…')
         rows.push(h(CostRow, {
           key: 'model',
           label: '当前模型',
           value: model.priced === true ? (formatCny(model.cny) ?? '—') : '—',
-          glyph: '!',
-          lines,
         }))
-      }
-      const peer = model?.peer ?? null
-      if (peer !== null && peer.cny > 0) {
-        const others = (model.routes ?? []).filter(route => route.provider !== model.provider)
-        rows.push(h(CostRow, {
-          key: 'peer',
-          label: '其他路由',
-          value: formatCny(peer.cny) ?? '—',
-          glyph: '!',
-          lines: [
-            ...others.map(route => `${route.provider} ${formatCny(route.cny)} · ${formatCount(route.sessions)} 个会话`),
-            '同一模型在其它 provider 的合计，不计入上方',
-          ],
-        }))
+        const peer = model.peer
+        if (model.priced === true && peer !== null && peer !== undefined) {
+          rows.push(h(CostRow, {
+            key: 'all',
+            label: '全局合计',
+            value: formatCny(model.cny + peer.cny) ?? '—',
+          }))
+        }
       }
       if (rows.length === 0) return null
       return h('div', { className: 'mu-cost' }, rows)
@@ -532,7 +460,9 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = useState(false)
       // Release checks ride the dialog's own open state, not the 3 s poll.
       const update = useUpdate(open)
+      const refresh = () => { setNonce(value => value + 1) }
       const [pos, setPos] = useState(null)
+      const [nonce, setNonce] = useState(0)
       const anchorRef = useRef(null)
       const panelRef = useRef(null)
 
@@ -541,6 +471,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let alive = true
         let timer = null
+        let forceNext = nonce > 0
         const load = async () => {
           if (typeof document !== 'undefined' && document.hidden) {
             timer = setTimeout(load, POLL_MS)
@@ -553,6 +484,8 @@ window.__ModuleLoader__.load({
             // from its log and totals the selected model across the machine.
             if (sessionId !== null) query.set('session', sessionId)
             if (typeof sessionModel === 'string' && sessionModel !== '') query.set('model', sessionModel)
+            if (forceNext) query.set('force', '1')
+            forceNext = false
             const response = await fetch(`${ENDPOINT}?${query.toString()}`, { cache: 'no-store' })
             const data = await response.json()
             if (alive && data !== null && typeof data === 'object') setSnapshot(data)
@@ -564,7 +497,7 @@ window.__ModuleLoader__.load({
           alive = false
           if (timer !== null) clearTimeout(timer)
         }
-      }, [provider, sessionModel, sessionId])
+      }, [provider, sessionModel, sessionId, nonce])
 
       const place = useCallback(() => {
         const anchor = anchorRef.current
@@ -680,31 +613,23 @@ window.__ModuleLoader__.load({
       const Portal = typeof props.useDocumentPortal === 'function' ? props.useDocumentPortal() : null
       const withPortal = panel => (Portal === null ? createPortal(panel, document.body) : h(Portal, null, panel))
 
+      const modelName = cost?.model?.id ?? (meterless ? '模型' : active.label)
+
       return h(React.Fragment, null,
         pill,
         withPortal(h('div', {
           ref: panelRef,
           className: 'mu-panel',
           role: 'dialog',
-          'aria-label': meterless ? '本会话费用' : `${active.label} 订阅额度`,
+          'aria-label': `${modelName} 用量与费用`,
           style: pos === null
             ? { left: 12, bottom: 12, width: 320, visibility: 'hidden', pointerEvents: 'auto' }
             : { left: pos.left, bottom: pos.bottom, width: pos.width, pointerEvents: 'auto' },
         },
         h('div', { className: 'mu-title' },
-          h('span', null, meterless ? '模型' : meterless ? '模型' : active.label),
-          h('span', { className: 'mu-title-right' },
-            h('span', { className: exhausted ? 'mu-t-danger' : undefined },
-              meterless ? '仅费用' : (exhausted ? '⚠ 已用完' : '额度')),
-            h(Hint, {
-              glyph: '?',
-              label: '计算口径',
-              lines: [
-                `按 DeepSeek 官方价目（${cost?.price?.version ?? '—'}）折算，非各 provider 实付`,
-                '工作日 9–12、14–18 为高峰价，其余含节假日为空闲价',
-                meterless ? '当前路由没有订阅用量数据' : '额度为订阅级数据，不区分模型',
-              ],
-            }))),
+          h('span', { className: 'mu-model', title: active?.label ?? undefined }, modelName),
+          h('span', { className: exhausted ? 'mu-t-danger' : undefined },
+            meterless ? '仅费用' : (exhausted ? '⚠ 已用完' : '额度'))),
         h('div', { className: 'mu-rule', 'aria-hidden': 'true' }),
         meterless
           ? null
@@ -714,11 +639,6 @@ window.__ModuleLoader__.load({
               const spent = isExhausted(row.value)
               const rowTone = spent ? 'danger' : tierOf(row.value?.percent ?? NaN)
               const clock = formatClock(row.value?.resetsAt ?? null)
-              const left = formatRemaining(row.value?.resetsAt ?? null, now)
-              const resetText = spent ? '已用完' : (clock ?? '—')
-              const resetTitle = spent
-                ? (left === null ? '等待重置' : `等待重置 · ${left}`)
-                : (left === null ? '重置时间未知' : `${left}后重置`)
               return h('div', { key: row.key, className: 'mu-row' },
                 h('span', { className: spent ? 'mu-name mu-t-danger' : 'mu-name' },
                   spent ? `⚠ ${row.name}` : row.name),
@@ -731,15 +651,17 @@ window.__ModuleLoader__.load({
                   row.value === null ? '—' : `${Math.round(row.value.percent)}%`),
                 h('span', {
                   className: `mu-reset ${spent ? 'mu-t-danger' : ''}`.trim(),
-                  title: resetTitle,
-                }, resetText))
+                  title: clock === null ? undefined : `重置于 ${clock}`,
+                }, spent ? '已用完' : (formatRemaining(row.value?.resetsAt ?? null, now) ?? '—')))
             }),
         h(CostSection, { cost }),
         updateRow(update),
         h('div', { className: 'mu-foot' },
           h('span', null, age === null
             ? '—'
-            : `${age < 60 ? `${age} 秒前` : `${Math.round(age / 60)} 分钟前`}`)))))
+            : `${age < 60 ? `${age} 秒前` : `${Math.round(age / 60)} 分钟前`}`),
+          h(PanelButton, { className: 'mu-btn', onClick: refresh }, '刷新')))))
+
     }
 
     return {
